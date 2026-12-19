@@ -93,21 +93,33 @@ def _skill_from_path(value) -> str:
 
 
 def _skill_names_from_message(content) -> list[str]:
-    """Extract only ``<skill><name>...</name>`` tags from user message content."""
+    """Extract only leading ``<skill><name>...</name>`` tags (never mid-prompt mentions)."""
+    def extract(text: str) -> list[str]:
+        stripped = text.lstrip()
+        if not stripped.startswith("<skill>"):
+            return []
+        match = SKILL_TAG.match(stripped)
+        return [match.group(1)] if match else []
+
     names: list[str] = []
     if isinstance(content, str):
-        names.extend(SKILL_TAG.findall(content))
+        names.extend(extract(content))
     elif isinstance(content, list):
         for block in content:
             if isinstance(block, dict) and isinstance(block.get("text"), str):
-                names.extend(SKILL_TAG.findall(block["text"]))
+                names.extend(extract(block["text"]))
             elif isinstance(block, str):
-                names.extend(SKILL_TAG.findall(block))
+                names.extend(extract(block))
     return names
 
 
 def _iter_skill_files(folder: Path, max_depth: int = MAX_SKILL_DEPTH) -> list[Path]:
-    """Find ``SKILL.md`` recursively up to ``max_depth``, skipping dot-directories."""
+    """Find ``SKILL.md`` recursively up to ``max_depth``, skipping dot-directories.
+
+    Directory names like ``manage-credentials`` or ``rotate-oauth-tokens`` are
+    legitimate skill names: only ``.env*`` / ``.secrets*`` directories are skipped,
+    while the full ``is_secret_path`` guard applies to the ``SKILL.md`` file itself.
+    """
     if not folder.is_dir():
         return []
     found: list[Path] = []
@@ -119,13 +131,25 @@ def _iter_skill_files(folder: Path, max_depth: int = MAX_SKILL_DEPTH) -> list[Pa
         except OSError:
             continue
         for entry in entries:
-            if entry.name.startswith(".") or is_secret_path(entry):
+            low = entry.name.lower()
+            if entry.name.startswith(".") or low.startswith((".env", ".secrets")):
                 continue
-            if entry.is_file() and entry.name == "SKILL.md" and depth >= 1:
+            if entry.is_file() and entry.name == "SKILL.md" and depth >= 1 and not is_secret_path(entry):
                 found.append(entry)
             elif entry.is_dir() and depth < max_depth:
                 queue.append((entry, depth + 1))
     return sorted(found)
+
+
+def _plugin_version_key(path: Path) -> tuple:
+    """Sort key matching Codex: ``local`` wins, else highest numeric semver tuple."""
+    name = path.name
+    if name == "local":
+        return (2, (), "")
+    parts = name.lstrip("vV").split("-")[0].split(".")
+    if parts and all(part.isdigit() for part in parts):
+        return (1, tuple(int(part) for part in parts), name)
+    return (0, (), name)
 
 
 @dataclass
@@ -202,10 +226,36 @@ class CodexAdapter(Adapter):
     def sessions(self, since: datetime) -> list[SessionStat]:
         return self._scan(since).stats
 
+    def _known_mcp_aliases(self) -> list[str]:
+        aliases: set[str] = set()
+        for root in self.roots:
+            config = as_dict(read_toml(root / "config.toml", self))
+            for name in as_dict(config.get("mcp_servers")):
+                aliases.add(normalize_codex_mcp(str(name)))
+            cache = root / "plugins" / "cache"
+            if cache.is_dir():
+                for marketplace in sorted(p for p in cache.iterdir() if p.is_dir()):
+                    for plugin_dir in sorted(p for p in marketplace.iterdir() if p.is_dir()):
+                        versions = sorted((p for p in plugin_dir.iterdir() if p.is_dir()), key=_plugin_version_key)
+                        if not versions:
+                            continue
+                        install = versions[-1]
+                        mcp_cfg = read_json(install / ".mcp.json", self)
+                        if isinstance(mcp_cfg, dict):
+                            servers = mcp_cfg["mcpServers"] if isinstance(mcp_cfg.get("mcpServers"), dict) else mcp_cfg
+                            for name, val in servers.items():
+                                if isinstance(val, dict):
+                                    aliases.add(normalize_codex_mcp(str(name)))
+                        manifest = as_dict(read_json(install / ".codex-plugin" / "plugin.json", self))
+                        for name in as_dict(manifest.get("mcpServers")):
+                            aliases.add(normalize_codex_mcp(str(name)))
+        return sorted(aliases, key=len, reverse=True)
+
     def _scan(self, since: datetime) -> _Scan:
         if self._scan_since == since:
             return self._scan_result
         scan = _Scan()
+        known_mcp = self._known_mcp_aliases()
         sqlite_present = False
         for root in self.roots:
             if any(root.glob("*.sqlite")):
@@ -214,13 +264,13 @@ class CodexAdapter(Adapter):
                 scan.transcripts_found += 1
                 if not mtime_since(path, since):
                     continue
-                self._scan_file(path, since, scan)
+                self._scan_file(path, since, scan, known_mcp)
         if not scan.transcripts_found and sqlite_present:
             self.warn("no sessions/ or archived_sessions/ transcripts found; Codex SQLite state files are not parsed")
         self._scan_since, self._scan_result = since, scan
         return scan
 
-    def _scan_file(self, path: Path, since: datetime, scan: _Scan) -> None:
+    def _scan_file(self, path: Path, since: datetime, scan: _Scan, known_mcp: list[str] | None = None) -> None:
         records = iter_jsonl_zst(path, self) if path.name.lower().endswith(".jsonl.zst") else iter_jsonl(path, self)
         session_id = path.stem[:-6] if path.name.lower().endswith(".jsonl.zst") else path.stem
         cwd = ""
@@ -302,7 +352,7 @@ class CodexAdapter(Adapter):
                     )
                     args = _parse_args(raw_args)
                     raw_text = raw_args if isinstance(raw_args, str) else ""
-                    for event_kind, name in self._classify(tool, namespace, args, raw_text):
+                    for event_kind, name in self._classify(tool, namespace, args, raw_text, known_mcp or ()):
                         scan.events.append(UsageEvent(event_kind, name, when, session_id, cwd))
 
         if start is None:
@@ -319,18 +369,29 @@ class CodexAdapter(Adapter):
         )
 
     @staticmethod
-    def _classify(tool: str, namespace: str, args: dict, raw_text: str = "") -> list[tuple[str, str]]:
+    def _extract_mcp_server(raw: str, known_mcp: Sequence[str] = ()) -> str:
+        """Extract the MCP server name from ``mcp__<server>...``, preserving ``__`` inside known names."""
+        rest = raw[5:]
+        if not rest:
+            return ""
+        for alias in known_mcp:
+            if rest == alias or rest.startswith(alias + "__"):
+                return alias
+        return rest.split("__", 1)[0]
+
+    @classmethod
+    def _classify(
+        cls, tool: str, namespace: str, args: dict, raw_text: str = "", known_mcp: Sequence[str] = ()
+    ) -> list[tuple[str, str]]:
         if namespace.startswith("mcp__"):
-            server = namespace[5:].strip("_")
-            if "__" in namespace[5:]:
-                server = namespace.split("__", 2)[1]
+            server = cls._extract_mcp_server(namespace, known_mcp)
             if server and not server.startswith(MCP_APP_PREFIX):
                 return [("mcp_server", server)]
             return []
         if tool.startswith("mcp__"):
-            parts = tool.split("__")
-            if len(parts) >= 2 and parts[1] and not parts[1].startswith(MCP_APP_PREFIX):
-                return [("mcp_server", parts[1])]
+            server = cls._extract_mcp_server(tool, known_mcp)
+            if server and not server.startswith(MCP_APP_PREFIX):
+                return [("mcp_server", server)]
             return []
         if tool in SUBAGENT_TOOLS:
             role = args.get("agent_type") or args.get("role") or args.get("agent") or args.get("name")
@@ -358,6 +419,7 @@ class CodexAdapter(Adapter):
         claude_digests: set[str],
         shared_hits: list[str],
         source: str = "",
+        prefix: str = "",
     ) -> list[Item]:
         found: list[Item] = []
         for path in _iter_skill_files(folder):
@@ -367,7 +429,11 @@ class CodexAdapter(Adapter):
             seen_paths.add(key)
             if scope != "builtin" and (key in claude_paths or file_sha256(path) in claude_digests):
                 shared_hits.append(path.parent.name)
-            found.append(markdown_item("skill", path.parent.name, path, scope, self, source=source))
+            item = markdown_item("skill", prefix + path.parent.name, path, scope, self, source=source)
+            if prefix:
+                # Re-prefix any frontmatter name alias so plugin skills stay qualified as plugin:skill.
+                item.aliases = tuple(a if a.startswith(prefix) else prefix + a for a in item.aliases)
+            found.append(item)
         return found
 
     def _agents(self, folder: Path, scope: str, source: str = "") -> list[Item]:
@@ -411,11 +477,16 @@ class CodexAdapter(Adapter):
             )
         return found
 
-    def _mcp_from(self, container: dict, scope: str, source: str = "") -> list[Item]:
+    def _mcp_from(self, container: dict, scope: str, source: str = "", bare_map: bool = False) -> list[Item]:
         found: list[Item] = []
-        servers = container.get("mcp_servers")
-        if not isinstance(servers, dict):
-            servers = as_dict(container.get("mcpServers"))
+        if isinstance(container.get("mcp_servers"), dict):
+            servers = container["mcp_servers"]
+        elif isinstance(container.get("mcpServers"), dict):
+            servers = container["mcpServers"]
+        elif bare_map:
+            servers = {k: v for k, v in container.items() if isinstance(v, dict)}
+        else:
+            servers = {}
         for name, entry in servers.items():
             meta = as_dict(entry)
             enabled = not meta.get("disabled") and meta.get("enabled", True) is not False
@@ -449,11 +520,14 @@ class CodexAdapter(Adapter):
         items: list[Item] = []
         for marketplace in sorted(p for p in cache.iterdir() if p.is_dir()):
             for plugin_dir in sorted(p for p in marketplace.iterdir() if p.is_dir()):
-                versions = sorted(p for p in plugin_dir.iterdir() if p.is_dir())
+                versions = sorted((p for p in plugin_dir.iterdir() if p.is_dir()), key=_plugin_version_key)
                 if not versions:
                     continue
-                install = versions[-1]
                 key = f"{plugin_dir.name}@{marketplace.name}"
+                # Upstream loads plugins listed in config.toml; unconfigured cache entries are not active.
+                if key not in states:
+                    continue
+                install = versions[-1]
                 cfg = as_dict(states.get(key))
                 active = cfg.get("enabled", True) is not False
                 manifest = as_dict(read_json(install / ".codex-plugin" / "plugin.json", self))
@@ -471,11 +545,19 @@ class CodexAdapter(Adapter):
                 if not active:
                     continue
                 items += self._skills(
-                    install / "skills", "plugin", seen_paths, claude_paths, claude_digests, shared_hits, source=plugin_name
+                    install / "skills",
+                    "plugin",
+                    seen_paths,
+                    claude_paths,
+                    claude_digests,
+                    shared_hits,
+                    source=plugin_name,
+                    prefix=plugin_name + ":",
                 )
                 items += self._agents(install / "agents", "plugin", source=plugin_name)
-                mcp_cfg = as_dict(read_json(install / ".mcp.json", self))
-                items += self._mcp_from(mcp_cfg, "plugin", source=plugin_name)
+                mcp_cfg = read_json(install / ".mcp.json", self)
+                if isinstance(mcp_cfg, dict):
+                    items += self._mcp_from(mcp_cfg, "plugin", source=plugin_name, bare_map=True)
                 if isinstance(manifest.get("mcpServers"), dict):
                     items += self._mcp_from(manifest, "plugin", source=plugin_name)
                 hooks_cfg = as_dict(read_json(install / "hooks" / "hooks.json", self))

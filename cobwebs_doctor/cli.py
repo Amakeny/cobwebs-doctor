@@ -197,9 +197,9 @@ def main(argv: list[str] | None = None, now: datetime | None = None, home: Path 
     labels = ProjectLabels(snapshot.load_labels(folder))
     run_now = now or datetime.now(timezone.utc)
     if args.grace_days > 0:
-        first_seen, baselines = snapshot.history_index(folder, now=run_now)
+        first_seen, baselines, baseline_new = snapshot.history_index(folder, now=run_now)
     else:
-        first_seen, baselines = {}, {}
+        first_seen, baselines, baseline_new = {}, {}, set()
 
     def history_name(kind: str, name: str, scope: str) -> str:
         # Match redacted snapshot names (e.g. UUID connectors, nested skill folder prefixes).
@@ -225,6 +225,7 @@ def main(argv: list[str] | None = None, now: datetime | None = None, home: Path 
         first_seen=first_seen,
         baselines=baselines,
         history_name=history_name,
+        baseline_new=baseline_new,
     )
     result.projects = dict(sorted(labels.folders.items()))
     data = redact(result.to_dict(), home, args.show_paths)

@@ -63,6 +63,8 @@ def fn_call(
         payload["namespace"] = namespace
     if kind == "custom_tool_call":
         payload["input"] = json.dumps(args)
+        # Bogus arguments field ensures input (not arguments) is read (kills C04 / M1).
+        payload["arguments"] = json.dumps({"wrong": "value"})
     else:
         payload["arguments"] = json.dumps(args)
     return {"timestamp": timestamp, "type": "response_item", "payload": payload}
@@ -87,6 +89,8 @@ class CodexTest(TempDirTest):
         write(self.root / "skills" / "via-shell" / "SKILL.md", "---\ndescription: Shell read.\n---\n")
         write(self.root / "skills" / "explicit" / "SKILL.md", "---\ndescription: Explicit tool.\n---\n")
         write(self.root / "skills" / "mentioned" / "SKILL.md", "---\ndescription: Injected block.\n---\n")
+        # m3: skill folder whose name looks like a secret file must still be inventoried
+        write(self.root / "skills" / "manage-credentials" / "SKILL.md", "---\ndescription: Credential guide.\n---\n")
         write(self.root / "skills" / ".system" / "sys-tool" / "SKILL.md", "---\ndescription: Built-in.\n---\n")
         write(self.home / ".agents" / "skills" / "shared-skill" / "SKILL.md", "---\ndescription: Shared.\n---\n")
         write(self.home / ".claude" / "skills" / "shared-skill" / "SKILL.md", "---\ndescription: Shared.\n---\n")
@@ -117,6 +121,9 @@ args = [
 [mcp_servers.Some-Server]
 command = "npx"
 
+[mcp_servers.a--b]
+command = "npx"
+
 [mcp_servers."my.api"]
 url = "https://example.invalid/mcp"
 
@@ -130,6 +137,9 @@ description = "Role from config.toml."
 [plugins."demo-pack@market"]
 enabled = true
 
+[plugins."other-pack@market"]
+enabled = true
+
 [plugins."sleeping-pack@market"]
 enabled = false
 
@@ -140,10 +150,28 @@ enabled = false
         )
 
         # Installed plugins in $CODEX_HOME/plugins/cache/<marketplace>/<plugin>/<version>/
-        plug = self.root / "plugins" / "cache" / "market" / "demo-pack" / "1.0.0"
+        # C08: 1.9.0 and 1.10.0 both present -> semver must pick 1.10.0 (not string-sorted 1.9.0)
+        old_plug = self.root / "plugins" / "cache" / "market" / "demo-pack" / "1.9.0"
+        write(old_plug / ".codex-plugin" / "plugin.json", json.dumps({"name": "demo-pack"}))
+        write(old_plug / "skills" / "stale-v9" / "SKILL.md", "---\ndescription: Old.\n---\n")
+
+        plug = self.root / "plugins" / "cache" / "market" / "demo-pack" / "1.10.0"
         write(plug / ".codex-plugin" / "plugin.json", json.dumps({"name": "demo-pack"}))
-        write(plug / "skills" / "pack-lint" / "SKILL.md", "---\ndescription: Lint.\n---\n")
-        write(plug / ".mcp.json", json.dumps({"mcpServers": {"pack-db": {"command": "npx"}}}))
+        write(plug / "skills" / "lint" / "SKILL.md", "---\ndescription: Lint.\n---\n")
+        write(plug / "agents" / "pack-agent.toml", 'name = "pack-agent"\ndescription = "Plugin agent."\n')
+        write(plug / "hooks" / "hooks.json", json.dumps({"hooks": {"Stop": [{"matcher": "*", "hooks": [{"type": "command", "command": "python pack_stop.py"}]}]}}))
+        # N3: bare server map in .mcp.json (no mcpServers wrapper)
+        write(plug / ".mcp.json", json.dumps({"pack-db": {"command": "npx"}}))
+
+        # N1: second plugin with a same-named skill "lint" must NOT collapse with demo-pack:lint
+        other = self.root / "plugins" / "cache" / "market" / "other-pack" / "1.0.0"
+        write(other / ".codex-plugin" / "plugin.json", json.dumps({"name": "other-pack"}))
+        write(other / "skills" / "lint" / "SKILL.md", "---\ndescription: Other lint.\n---\n")
+
+        # N3: cache folder with no [plugins.*] entry in config.toml must NOT be loaded
+        unconf = self.root / "plugins" / "cache" / "market" / "unconfigured-pack" / "1.0.0"
+        write(unconf / ".codex-plugin" / "plugin.json", json.dumps({"name": "unconfigured-pack"}))
+        write(unconf / "skills" / "ghost-skill" / "SKILL.md", "---\ndescription: Ghost.\n---\n")
 
         sleeping = self.root / "plugins" / "cache" / "market" / "sleeping-pack" / "1.0.0"
         write(sleeping / ".codex-plugin" / "plugin.json", json.dumps({"name": "sleeping-pack"}))
@@ -178,18 +206,35 @@ enabled = false
                     "payload": {
                         "type": "message",
                         "role": "user",
-                        "content": [{"type": "input_text", "text": "<skill><name>mentioned</name></skill> SYNTHETIC-PROMPT-MARKER"}],
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": "<skill><name>mentioned</name></skill>\nBody mentioning <skill><name>doc-example</name></skill>",
+                            },
+                            # N2: ordinary question containing the literal tag mid-text must NOT leak or match
+                            {
+                                "type": "input_text",
+                                "text": "Why did <skill><name>zzcodexleak</name></skill> fail? SYNTHETIC-PROMPT-MARKER",
+                            },
+                            # N1: qualified plugin skill mention
+                            {
+                                "type": "input_text",
+                                "text": "<skill><name>other-pack:lint</name></skill>",
+                            },
+                        ],
                     },
                 },
                 token_event(1500, cached=1000),
-                # B1: separate namespace + name AND hyphenated server (both namespaced and legacy flat)
+                # B1 + m7: separate namespace + name, hyphenated, and double-underscore server names
                 fn_call("c1", "search", {"q": "hello"}, namespace="mcp__docs"),
                 fn_call("c1b", "fetch", {}, namespace="mcp__Some_Server"),
+                fn_call("c1c", "ping", {}, namespace="mcp__a__b"),
                 fn_call("c2", "list", {}, kind="custom_tool_call", namespace="mcp__my_api"),
                 fn_call("c2b", "mcp__pack_db__query", {}),
+                # C04: custom_tool_call reads `input`, NOT `arguments`
+                fn_call("c4d", "shell", {"command": f"cat {self.root / 'skills' / 'via-shell' / 'SKILL.md'}"}, kind="custom_tool_call"),
                 fn_call("c3", "spawn_agent", {"agent_type": "reviewer"}),
                 fn_call("c4", "read_file", {"path": str(self.root / "skills" / "alpha" / "SKILL.md")}),
-                fn_call("c4b", "shell", {"command": f"cat {self.root / 'skills' / 'via-shell' / 'SKILL.md'}"}),
                 fn_call("c4c", "use_skill", {"skill": "explicit"}),
                 fn_call("c1", "search", {"q": "duplicate"}, namespace="mcp__docs"),  # dedup by call_id
                 {"timestamp": WHEN, "type": "compacted", "payload": {}},
@@ -262,36 +307,49 @@ enabled = false
         self.assertEqual(by_kind["skill"]["explicit"].uses, 1)
         self.assertEqual(by_kind["skill"]["mentioned"].uses, 1)
         self.assertIn("nested-skill", by_kind["skill"])
+        self.assertIn("manage-credentials", by_kind["skill"])  # m3
         self.assertEqual(by_kind["skill"]["sys-tool"].scope, "builtin")
         self.assertIn("proj-skill", by_kind["skill"])
         self.assertIn("shared-skill", by_kind["skill"])
-        self.assertIn("pack-lint", by_kind["skill"])
+        # N1: qualified plugin skills stay distinct and attribute to the right plugin
+        self.assertEqual(by_kind["skill"]["demo-pack:lint"].uses, 0)
+        self.assertEqual(by_kind["skill"]["other-pack:lint"].uses, 1)
+        self.assertNotIn("stale-v9", by_kind["skill"])  # C08: 1.10.0 beat 1.9.0
+        self.assertNotIn("ghost-skill", by_kind["skill"])  # N3: unconfigured cache entry ignored
         self.assertNotIn("sleep-skill", by_kind["skill"])
 
         self.assertEqual(by_kind["subagent"]["reviewer"].uses, 2)
         self.assertEqual(by_kind["subagent"]["reviewer"].verdict, "used")
         self.assertEqual(by_kind["subagent"]["unused-agent"].verdict, "unused")
         self.assertIn("cfg-role", by_kind["subagent"])
+        self.assertIn("pack-agent", by_kind["subagent"])  # C10: plugin agents
 
-        # B1: namespaced, hyphenated and flat legacy calls all match
+        # B1 + m7: namespaced, hyphenated, double-underscore and flat legacy calls all match
         self.assertEqual(by_kind["mcp_server"]["docs"].uses, 1)
         self.assertEqual(by_kind["mcp_server"]["Some-Server"].uses, 1)
+        self.assertEqual(by_kind["mcp_server"]["a--b"].uses, 1)
         self.assertEqual(by_kind["mcp_server"]["my.api"].uses, 1)
-        self.assertEqual(by_kind["mcp_server"]["pack-db"].uses, 1)
+        self.assertEqual(by_kind["mcp_server"]["pack-db"].uses, 1)  # N3: bare .mcp.json map
         self.assertTrue(by_kind["mcp_server"]["docs"].enabled)  # [[skills.config]] did not leak into docs
         self.assertFalse(by_kind["mcp_server"]["off_srv"].enabled)
         self.assertEqual(by_kind["mcp_server"]["off_srv"].uses, 0)
 
-        # I2: plugins from cache/, NOT project source manifest
+        # I2 + N1 + N3: plugins from cache/, NOT project source manifest or unconfigured cache
         self.assertIn("demo-pack@market", by_kind["plugin"])
         self.assertEqual(by_kind["plugin"]["demo-pack@market"].uses, 1)
+        self.assertEqual(by_kind["plugin"]["other-pack@market"].uses, 1)
         self.assertFalse(by_kind["plugin"]["sleeping-pack@market"].enabled)
+        self.assertNotIn("unconfigured-pack@market", by_kind["plugin"])
         self.assertNotIn("source-only", by_kind["plugin"])
 
         self.assertEqual(by_kind["hook"]["PreToolUse[shell] guard.py"].verdict, "unknown")
+        self.assertIn("demo-pack: Stop[*] pack_stop.py", by_kind["hook"])  # C09: plugin hooks
         self.assertIn("AGENTS.override.md", by_kind["rules_file"])
         # Empty project AGENTS.override.md must not hide project AGENTS.md
         self.assertTrue(any(n.endswith("/AGENTS.md") for n in by_kind["rules_file"]))
+
+        # N2: neither mid-prompt tag nor doc-example inside skill body leaks into unmatched usage
+        self.assertEqual(report.unmatched_usage, [])
 
         warnings = "\n".join(report.warnings)
         self.assertIn("experimental adapter", warnings)
@@ -339,8 +397,20 @@ enabled = false
         self.assertTrue(any("SQLite state files are not parsed" in w for w in report.warnings))
         self.assertEqual([i.name for i in report.items], ["helper"])
 
+    def test_plugin_local_version_beats_semver(self):
+        root = self.tmp / "local-plug"
+        write(root / "config.toml", '[plugins."p@m"]\nenabled = true\n')
+        v2 = root / "plugins" / "cache" / "m" / "p" / "2.0.0"
+        loc = root / "plugins" / "cache" / "m" / "p" / "local"
+        write(v2 / "skills" / "from-v2" / "SKILL.md", "---\n---\n")
+        write(loc / "skills" / "from-local" / "SKILL.md", "---\n---\n")
+        report = core.scan([CodexAdapter(roots=[root], home=self.tmp / "eh", env={})], days=30, rare=2, now=NOW).agents["codex"]
+        names = [i.name for i in report.items if i.kind == "skill"]
+        self.assertIn("p:from-local", names)
+        self.assertNotIn("p:from-v2", names)
+
     def test_minimal_toml_fallback_edge_cases(self):
-        # I7: every edge case from the audit
+        # I7 + T03: lone unbalanced "[" inside a quoted array string must NOT swallow later tables
         parsed = _parse_toml_minimal(
             '''
 # header comment
@@ -351,8 +421,8 @@ count = 42
 command = "npx"
 docs_inline = { command = "x", enabled = false }
 bracket_in_str = [
-  "[x",
-  "]",
+  "[",
+  "plain",
 ]
 desc = """line 1 \\"""quoted\\"""
 line 2"""

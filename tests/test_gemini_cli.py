@@ -44,7 +44,8 @@ class GeminiCliTest(TempDirTest):
         # User rules, skills, shared skill, disabled skill, command, agent (+ _ignored agent), JSONC settings
         write(self.gemini / "GEMINI.md", "global gemini instructions\n")
         write(self.gemini / "skills" / "notes" / "SKILL.md", "---\ndescription: Takes notes.\n---\n")
-        write(self.gemini / "skills" / "muted" / "SKILL.md", "---\ndescription: Disabled.\n---\n")
+        # m5: disabled by frontmatter name, case-insensitively
+        write(self.gemini / "skills" / "muted-dir" / "SKILL.md", "---\nname: MutedSkill\ndescription: Disabled.\n---\n")
         write(self.home / ".agents" / "skills" / "shared-skill" / "SKILL.md", "---\ndescription: Shared.\n---\n")
         write(self.home / ".claude" / "skills" / "shared-skill" / "SKILL.md", "---\ndescription: Shared.\n---\n")
         write(
@@ -58,7 +59,7 @@ class GeminiCliTest(TempDirTest):
             self.gemini / "settings.json",
             """{
   // comment must not break parsing
-  "skills": { "disabled": ["muted"] },
+  "skills": { "disabled": ["mutedskill"] },
   "mcpServers": {
     "my-docs": { "command": "npx" },
     "idle-srv": { "command": "npx" },
@@ -72,7 +73,8 @@ class GeminiCliTest(TempDirTest):
 }""",
         )
 
-        # Extension with skill, command, MCP, hook and contextFileName
+        # Extension with skill, command, MCP, hook and contextFileName (+ E10 traversal attempt)
+        write(self.gemini / "extensions" / "outside.md", "must-not-read-outside\n")
         ext = self.gemini / "extensions" / "toolbox"
         write(
             ext / "gemini-extension.json",
@@ -80,11 +82,15 @@ class GeminiCliTest(TempDirTest):
                 {
                     "name": "toolbox",
                     "mcpServers": {"ext-db": {"command": "npx"}},
-                    "contextFileName": "EXT.md",
+                    "contextFileName": ["EXT.md", "../outside.md"],
                 }
             ),
         )
         write(ext / "EXT.md", "extension context rules\n")
+        # m5: extension without contextFileName defaults to GEMINI.md
+        ext_default = self.gemini / "extensions" / "default-ctx"
+        write(ext_default / "gemini-extension.json", json.dumps({"name": "default-ctx"}))
+        write(ext_default / "GEMINI.md", "default extension context\n")
         write(ext / "skills" / "lint" / "SKILL.md", "---\ndescription: Lints.\n---\n")
         write(
             ext / "hooks" / "hooks.json",
@@ -107,12 +113,19 @@ class GeminiCliTest(TempDirTest):
                     "startTime": WHEN,
                     "kind": "main",
                     "messages": [
-                        # B3 + I6: custom command lives in displayContent; expanded content must not be scanned
+                        # B3 + I6 + E05: upstream writes displayContent as a list of parts
                         {
                             "type": "user",
                             "timestamp": WHEN,
-                            "displayContent": "/git:commit",
+                            "displayContent": [{"text": "/git:commit"}],
                             "content": "Expanded prompt body SYNTHETIC-PROMPT-MARKER",
+                        },
+                        # m4: prompt starting with /word + @file (not an installed command) must not leak
+                        {
+                            "type": "user",
+                            "timestamp": WHEN,
+                            "displayContent": [{"text": "/zzpromptfile @src/app.py"}],
+                            "content": "expanded",
                         },
                         # Ordinary prompt starting with /word must NOT leak into unmatched_usage
                         {
@@ -156,7 +169,8 @@ class GeminiCliTest(TempDirTest):
             "\n".join(
                 [
                     json.dumps({"sessionId": "g-2", "startTime": WHEN, "kind": "main"}),
-                    json.dumps({"$set": {"lastUpdated": WHEN}}),
+                    # E13: $set record carrying message-like fields must be skipped
+                    json.dumps({"$set": {"lastUpdated": WHEN}, "type": "gemini", "timestamp": WHEN, "tokens": {"input": 77777}}),
                     json.dumps({"$rewindTo": "msg-0"}),
                     json.dumps(
                         {
@@ -238,10 +252,10 @@ class GeminiCliTest(TempDirTest):
         self.assertEqual(by_kind["skill"]["notes"].uses, 1)
         self.assertEqual(by_kind["skill"]["lint"].uses, 1)
         self.assertEqual(by_kind["skill"]["lint"].source, "toolbox")
-        self.assertFalse(by_kind["skill"]["muted"].enabled)
+        self.assertFalse(by_kind["skill"]["muted-dir"].enabled)  # m5: frontmatter + case-insensitive
         self.assertIn("local", by_kind["skill"])
         self.assertIn("shared-skill", by_kind["skill"])
-        # B3: custom command matched from displayContent
+        # B3: custom command matched from list-shaped displayContent (E05)
         self.assertEqual(by_kind["command"]["git:commit"].uses, 1)
         self.assertFalse(by_kind["command"]["git:commit"].always_loaded)
         self.assertIn("proj-cmd", by_kind["command"])
@@ -258,6 +272,8 @@ class GeminiCliTest(TempDirTest):
         self.assertIn("toolbox: AfterTool[*] ext_hook.py", by_kind["hook"])
         self.assertIn("GEMINI.md", by_kind["rules_file"])
         self.assertIn("toolbox:EXT.md", by_kind["rules_file"])
+        self.assertIn("default-ctx:GEMINI.md", by_kind["rules_file"])  # m5
+        self.assertNotIn("toolbox:../outside.md", by_kind["rules_file"])  # E10
         self.assertTrue(any(n.endswith("/GEMINI.md") for n in by_kind["rules_file"]))
 
         warnings = "\n".join(report.warnings)

@@ -170,14 +170,22 @@ class GracePeriodTest(TempDirTest):
         )
         (history / "snapshot-2026-01-25.json").write_text("bad json", encoding="utf-8")
 
-        seen, baselines = snapshot.history_index(history, now=NOW)
+        seen, baselines, baseline_new = snapshot.history_index(history, now=NOW)
         self.assertNotIn(("dummy", "mcp_server", "future-srv", ""), seen)
         # Earliest snapshot beats latest snapshot for old-srv
         self.assertEqual(seen[("dummy", "mcp_server", "old-srv", "")].date().isoformat(), baseline_day)
 
         edited = _touch_at(self.tmp / "edited" / "SKILL.md", NOW - timedelta(days=1))
+        # G08: file with 20-day-old mtime beats a 3-day-old post-baseline snapshot
+        old_mtime_file = _touch_at(self.tmp / "old-mtime" / "SKILL.md", NOW - timedelta(days=20))
+        seen[("dummy", "skill", "old-mtime", "")] = NOW - timedelta(days=3)
+        # G08: post-baseline snapshot 20 days ago beats a 1-day-old mtime
+        recent_edit_post = _touch_at(self.tmp / "post-edited" / "SKILL.md", NOW - timedelta(days=1))
+        seen[("dummy", "skill", "post-edited", "")] = NOW - timedelta(days=18)
         items = [
             Item("skill", "edited", "project", path=edited, project="project-1"),
+            Item("skill", "old-mtime", "user", path=old_mtime_file),
+            Item("skill", "post-edited", "user", path=recent_edit_post),
             Item("mcp_server", "old-srv", "user"),
             Item("mcp_server", "added-srv", "user"),
             Item("mcp_server", "brand-new-srv", "user"),
@@ -191,16 +199,82 @@ class GracePeriodTest(TempDirTest):
             agent="dummy",
             first_seen=seen,
             baselines=baselines,
+            baseline_new=baseline_new,
         )
         self.assertEqual(
             {i.name: i.verdict for i in items},
             {
                 "edited": "unused",  # in baseline, edited later
+                "old-mtime": "unused",  # G08: old mtime beats recent post-baseline snapshot
+                "post-edited": "unused",  # G08: older post-baseline snapshot beats recent mtime
                 "old-srv": "unused",  # in baseline (not overridden by 3-day-old snapshot)
                 "added-srv": "new",  # first appeared after baseline, 3 days ago
                 "brand-new-srv": "new",  # absent from history while baseline exists
             },
         )
+
+    def test_baseline_pre_mtime_and_same_day_rerun_and_edit_fresh_m1_m2_g04(self):
+        # Covers G04 (pre-baseline mtime stays new), m1 (same-day rerun keeps first_run_at), m2 (edit keeps fresh skill new)
+        root = self.tmp / "codex-m1m2"
+        cfg = root / "config.toml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text('[mcp_servers.old_srv]\ncommand = "npx"\n', encoding="utf-8")
+        fresh_skill = Path(_touch_at(root / "skills" / "fresh" / "SKILL.md", NOW - timedelta(days=2)))
+        history = self.tmp / "hist-m1m2"
+
+        def run(when) -> dict:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = cli.main(
+                    ["--agents", "codex", "--root", f"codex={root}", "--snapshot-dir", str(history), "--format", "json"],
+                    now=when,
+                    home=self.tmp / "eh-m1m2",
+                )
+            self.assertEqual(code, 0)
+            return {i["name"]: i["verdict"] for i in json.loads(out.getvalue())["agents"]["codex"]["items"]}
+
+        # Run 1 (baseline): old_srv unused, fresh new
+        r1 = run(NOW)
+        self.assertEqual((r1["old_srv"], r1["fresh"]), ("unused", "new"))
+        # Run 2 (same day, +5 min): add added_srv -> new, old_srv stays unused, fresh stays new (G04)
+        cfg.write_text('[mcp_servers.old_srv]\ncommand = "npx"\n\n[mcp_servers.added_srv]\ncommand = "npx"\n', encoding="utf-8")
+        r2 = run(NOW + timedelta(minutes=5))
+        self.assertEqual((r2["old_srv"], r2["fresh"], r2["added_srv"]), ("unused", "new", "new"))
+        # m2: editing fresh skill after baseline must keep it "new" until grace expires
+        ts_after = (NOW + timedelta(days=1)).timestamp()
+        os.utime(fresh_skill, (ts_after, ts_after))
+        r3 = run(NOW + timedelta(days=2))
+        self.assertEqual(r3["fresh"], "new")
+        # m1: after 15 days from baseline, added_srv (added on run 2) expires to unused
+        r4 = run(NOW + timedelta(days=15))
+        self.assertEqual((r4["old_srv"], r4["fresh"], r4["added_srv"]), ("unused", "unused", "unused"))
+
+    def test_redacted_uuid_server_matches_baseline_g09(self):
+        # G09 / M2: a UUID-named MCP server is stored redacted as connector-<hash>
+        uuid_srv = "00000000-0000-4000-8000-000000009999"
+        root = self.tmp / "codex-uuid"
+        cfg = root / "config.toml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(f'[mcp_servers."{uuid_srv}"]\ncommand = "npx"\n', encoding="utf-8")
+        history = self.tmp / "hist-uuid"
+
+        def run(when) -> dict:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = cli.main(
+                    ["--agents", "codex", "--root", f"codex={root}", "--snapshot-dir", str(history), "--format", "json"],
+                    now=when,
+                    home=self.tmp / "eh-uuid",
+                )
+            self.assertEqual(code, 0)
+            items = json.loads(out.getvalue())["agents"]["codex"]["items"]
+            return {i["name"]: i["verdict"] for i in items}
+
+        first = run(NOW)
+        self.assertEqual(list(first.values()), ["unused"])
+        self.assertTrue(next(iter(first)).startswith("connector-"))
+        second = run(NOW + timedelta(days=1))
+        self.assertEqual(list(second.values()), ["unused"])
 
     def test_multi_run_cli_grace_period_baseline_b4(self):
         # Directly reproduces B4: old path-less MCP server must stay "unused" on run 1, 2 and 3.

@@ -46,6 +46,7 @@ def scan(
     first_seen: dict[tuple[str, str, str, str], datetime] | None = None,
     baselines: dict[str, datetime] | None = None,
     history_name: Callable[[str, str, str], str] | None = None,
+    baseline_new: set[tuple[str, str, str, str]] | None = None,
 ) -> Snapshot:
     labels = labels or ProjectLabels()
     now = now or datetime.now(timezone.utc)
@@ -67,6 +68,7 @@ def scan(
                 first_seen=first_seen,
                 baselines=baselines,
                 history_name=history_name,
+                baseline_new=baseline_new,
             )
         except Exception as error:  # one broken agent must not take the report down
             adapter.warn(f"{adapter.name}: scan failed ({type(error).__name__}: {error})")
@@ -85,6 +87,7 @@ def evaluate(
     first_seen: dict[tuple[str, str, str, str], datetime] | None = None,
     baselines: dict[str, datetime] | None = None,
     history_name: Callable[[str, str, str], str] | None = None,
+    baseline_new: set[tuple[str, str, str, str]] | None = None,
 ) -> AgentReport:
     labels = labels or ProjectLabels()
     events = adapter.usage(since)
@@ -102,6 +105,7 @@ def evaluate(
         first_seen=first_seen,
         baselines=baselines,
         history_name=history_name,
+        baseline_new=baseline_new,
     )
     items.sort(key=lambda i: (i.kind, i.name.lower()))
 
@@ -261,6 +265,7 @@ def _item_first_seen(
     baselines: dict[str, datetime] | None,
     now: datetime,
     history_name: Callable[[str, str, str], str] | None = None,
+    baseline_new: set[tuple[str, str, str, str]] | None = None,
 ) -> datetime | None:
     """Earliest known age for grace-period checks.
 
@@ -270,7 +275,9 @@ def _item_first_seen(
       get ``now`` (so even path-less items get a grace period on first sight).
     - For file-backed items, ``mtime`` (when ``<= now``) is combined with
       snapshot history so editing an old tracked file does not reset its age,
-      while a newly created file gets a grace period on run 1.
+      while a newly created file gets a grace period on run 1. If the item was
+      already ``new`` in the baseline snapshot, editing it does not end its
+      grace period early (it stays anchored to ``baseline``).
     - Future ``mtime`` values (clock skew) and preserved old ``mtime`` values
       are not treated specially: future ``mtime`` is ignored.
     """
@@ -278,14 +285,22 @@ def _item_first_seen(
     if baseline is not None and baseline > now:
         baseline = None
     recorded = None
+    matched_key = None
     if first_seen:
         base_name = item.name.removeprefix(f"{item.project}:") if item.project else item.name
-        recorded = first_seen.get((agent, item.kind, base_name, item.project))
-        if recorded is None and history_name is not None:
+        key = (agent, item.kind, base_name, item.project)
+        recorded = first_seen.get(key)
+        if recorded is not None:
+            matched_key = key
+        elif history_name is not None:
             mapped = history_name(item.kind, base_name, item.scope)
-            recorded = first_seen.get((agent, item.kind, mapped, item.project))
+            alt_key = (agent, item.kind, mapped, item.project)
+            recorded = first_seen.get(alt_key)
+            if recorded is not None:
+                matched_key = alt_key
         if recorded is not None and recorded > now:
             recorded = None
+            matched_key = None
 
     mtime = None
     if item.path:
@@ -298,8 +313,13 @@ def _item_first_seen(
 
     if recorded is not None:
         if baseline is not None and recorded <= baseline:
-            # Already present at the start of history: only a pre-baseline mtime keeps it "new".
-            return mtime if (mtime is not None and mtime < baseline) else None
+            # Already present at the start of history: keep pre-baseline mtime,
+            # or anchor to baseline if it was already marked "new" then (so an edit does not end grace).
+            if mtime is not None and mtime < baseline:
+                return mtime
+            if baseline_new and matched_key in baseline_new:
+                return baseline
+            return None
         return min(recorded, mtime) if mtime is not None else recorded
 
     if mtime is not None:
@@ -325,6 +345,7 @@ def assign_verdicts(
     first_seen: dict[tuple[str, str, str, str], datetime] | None = None,
     baselines: dict[str, datetime] | None = None,
     history_name: Callable[[str, str, str], str] | None = None,
+    baseline_new: set[tuple[str, str, str, str]] | None = None,
 ) -> None:
     trackable_plugins = {i.source for i in items if i.kind in COMPONENT_KINDS and i.source and i.enabled}
     cutoff = _grace_cutoff(now, grace_days) if (grace_days > 0 and now is not None) else None
@@ -336,7 +357,7 @@ def assign_verdicts(
             item.verdict = "unknown"
         elif item.uses == 0:
             seen = (
-                _item_first_seen(agent, item, first_seen, baselines, now, history_name)
+                _item_first_seen(agent, item, first_seen, baselines, now, history_name, baseline_new)
                 if (cutoff is not None and now is not None)
                 else None
             )

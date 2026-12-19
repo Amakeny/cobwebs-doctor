@@ -26,9 +26,18 @@ def default_dir(env: Mapping[str, str] | None = None, platform: str | None = Non
 
 
 def write(snapshot: dict, folder: Path) -> Path:
-    """Write today's snapshot, replacing an earlier run of the same day."""
+    """Write today's snapshot, replacing an earlier run of the same day.
+
+    Preserves the earliest ``first_run_at`` timestamp recorded on that day so
+    same-day reruns on install day do not shift the grace-period baseline.
+    """
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"snapshot-{snapshot['generated_at'][:10]}.json"
+    existing = load(path) if path.is_file() else None
+    if existing:
+        first_run = existing.get("first_run_at") or existing.get("generated_at")
+        if isinstance(first_run, str):
+            snapshot = {**snapshot, "first_run_at": first_run}
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(snapshot, ensure_ascii=False, indent=1), encoding="utf-8")
     temporary.replace(path)
@@ -68,21 +77,24 @@ def save_labels(folder: Path, labels: dict) -> None:
 
 def history_index(
     folder: Path, now: datetime | None = None
-) -> tuple[dict[tuple[str, str, str, str], datetime], dict[str, datetime]]:
-    """Return ``(first_seen, baselines)`` from snapshots strictly up to ``now``.
+) -> tuple[dict[tuple[str, str, str, str], datetime], dict[str, datetime], set[tuple[str, str, str, str]]]:
+    """Return ``(first_seen, baselines, baseline_new)`` from snapshots up to ``now``.
 
     ``first_seen`` maps ``(agent, kind, base_name, project)`` to the earliest
     snapshot timestamp containing that item. ``baselines`` maps each ``agent``
     to its earliest snapshot timestamp, so path-less items already present when
     history began are not mislabelled ``new`` on subsequent runs.
+    ``baseline_new`` records items that were already labelled ``new`` in that
+    baseline snapshot so editing them later does not end their grace period early.
     """
     earliest: dict[tuple[str, str, str, str], datetime] = {}
     baselines: dict[str, datetime] = {}
+    baseline_new: set[tuple[str, str, str, str]] = set()
     for path in history(folder):
         data = load(path)
         if not data:
             continue
-        raw_time = data.get("generated_at")
+        raw_time = data.get("first_run_at") or data.get("generated_at")
         if not isinstance(raw_time, str):
             continue
         try:
@@ -94,8 +106,10 @@ def history_index(
         if now is not None and when > now:
             continue
         for agent, report in data.get("agents", {}).items():
-            if agent not in baselines or when < baselines[agent]:
+            is_baseline = agent not in baselines or when < baselines[agent]
+            if is_baseline:
                 baselines[agent] = when
+                baseline_new = {k for k in baseline_new if k[0] != agent}
             for item in report.get("items", []):
                 project = str(item.get("project") or "")
                 raw_name = str(item.get("name") or "")
@@ -103,7 +117,9 @@ def history_index(
                 key = (agent, str(item.get("kind") or ""), base_name, project)
                 if key not in earliest or when < earliest[key]:
                     earliest[key] = when
-    return earliest, baselines
+                if when == baselines[agent] and item.get("verdict") == "new":
+                    baseline_new.add(key)
+    return earliest, baselines, baseline_new
 
 
 def first_seen(folder: Path, now: datetime | None = None) -> dict[tuple[str, str, str, str], datetime]:

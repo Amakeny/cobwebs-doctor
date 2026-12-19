@@ -138,14 +138,22 @@ class GeminiCliAdapter(Adapter):
                 pairs.append((tmp_dir, root))
         return pairs
 
-    def _known_servers_and_agents(self) -> tuple[list[str], set[str]]:
+    def _known_servers_agents_commands(self) -> tuple[list[str], set[str], set[str]]:
         servers: set[str] = set()
         agents: set[str] = set()
+        commands: set[str] = set()
+
+        def add_commands(folder: Path) -> None:
+            if folder.is_dir():
+                for path in folder.rglob("*.toml"):
+                    commands.add(":".join(path.relative_to(folder).with_suffix("").parts))
+
         for _tmp, config in self._root_pairs():
             settings = as_dict(read_json(config / "settings.json", self, comments=True))
             servers.update(str(k) for k in as_dict(settings.get("mcpServers")))
             if (config / "agents").is_dir():
                 agents.update(p.stem for p in (config / "agents").glob("*.md") if not p.name.startswith("_"))
+            add_commands(config / "commands")
             ext_root = config / "extensions"
             if ext_root.is_dir():
                 for ext in sorted(p for p in ext_root.iterdir() if p.is_dir()):
@@ -153,7 +161,8 @@ class GeminiCliAdapter(Adapter):
                     servers.update(str(k) for k in as_dict(manifest.get("mcpServers")))
                     if (ext / "agents").is_dir():
                         agents.update(p.stem for p in (ext / "agents").glob("*.md") if not p.name.startswith("_"))
-        return sorted(servers, key=len, reverse=True), agents
+                    add_commands(ext / "commands")
+        return sorted(servers, key=len, reverse=True), agents, commands
 
     # --- transcripts ---------------------------------------------------------
 
@@ -198,17 +207,22 @@ class GeminiCliAdapter(Adapter):
         if self._scan_since == since:
             return self._scan_result
         scan = _Scan()
-        servers, agents = self._known_servers_and_agents()
+        servers, agents, commands = self._known_servers_agents_commands()
         for tmp_dir, _config in self._root_pairs():
             for path, nested_subagent, project_dir in self._chat_files(tmp_dir):
                 if project_dir:
                     add_project(scan.projects, project_dir)
+                    # Include project-local commands so /proj-cmd in displayContent is recognised.
+                    proj_cmds = Path(project_dir) / ".gemini" / "commands"
+                    if proj_cmds.is_dir():
+                        for cmd_path in proj_cmds.rglob("*.toml"):
+                            commands.add(":".join(cmd_path.relative_to(proj_cmds).with_suffix("").parts))
                 if not mtime_since(path, since):
                     continue
                 if path.suffix.lower() == ".jsonl":
-                    self._scan_jsonl(path, nested_subagent, project_dir, since, servers, agents, scan)
+                    self._scan_jsonl(path, nested_subagent, project_dir, since, servers, agents, commands, scan)
                 else:
-                    self._scan_json(path, nested_subagent, project_dir, since, servers, agents, scan)
+                    self._scan_json(path, nested_subagent, project_dir, since, servers, agents, commands, scan)
         self._scan_since, self._scan_result = since, scan
         return scan
 
@@ -221,6 +235,7 @@ class GeminiCliAdapter(Adapter):
         since: datetime,
         servers: list[str],
         agents: set[str],
+        commands: set[str],
         scan: _Scan,
         state: dict,
     ) -> None:
@@ -234,8 +249,9 @@ class GeminiCliAdapter(Adapter):
         state["start"] = when if state["start"] is None else min(state["start"], when)
         if msg_type == "user":
             # Custom slash commands record the typed command in displayContent, while content holds the expanded prompt.
+            # Only match installed commands so a regular prompt like "/word @file" never leaks a word into unmatched usage.
             cmd = _command_from_display(message.get("displayContent"))
-            if cmd:
+            if cmd and cmd in commands:
                 scan.events.append(UsageEvent("command", cmd, when, session_id, project_dir))
             return
         if msg_type not in ("gemini", "model", "assistant"):
@@ -299,6 +315,7 @@ class GeminiCliAdapter(Adapter):
         since: datetime,
         servers: list[str],
         agents: set[str],
+        commands: set[str],
         scan: _Scan,
     ) -> None:
         data = read_json(path, self)
@@ -318,7 +335,9 @@ class GeminiCliAdapter(Adapter):
         messages = data.get("messages")
         for message in messages if isinstance(messages, list) else []:
             if isinstance(message, dict):
-                self._process_message(message, session_start, session_id, project_dir, since, servers, agents, scan, state)
+                self._process_message(
+                    message, session_start, session_id, project_dir, since, servers, agents, commands, scan, state
+                )
         if state["start"] is None:
             return
         scan.seen_sessions.add(session_id)
@@ -339,6 +358,7 @@ class GeminiCliAdapter(Adapter):
         since: datetime,
         servers: list[str],
         agents: set[str],
+        commands: set[str],
         scan: _Scan,
     ) -> None:
         session_id = path.stem
@@ -368,10 +388,12 @@ class GeminiCliAdapter(Adapter):
                 continue
             kind = record.get("type")
             if kind in ("user", "gemini", "model", "assistant"):
-                self._process_message(record, session_start, session_id, project_dir, since, servers, agents, scan, state)
+                self._process_message(
+                    record, session_start, session_id, project_dir, since, servers, agents, commands, scan, state
+                )
             elif kind == "add_message" and isinstance(record.get("message"), dict):
                 self._process_message(
-                    record["message"], session_start, session_id, project_dir, since, servers, agents, scan, state
+                    record["message"], session_start, session_id, project_dir, since, servers, agents, commands, scan, state
                 )
             elif kind == "tool_call" and isinstance(record.get("toolCall"), dict):
                 when = parse_time(record.get("timestamp")) or session_start
@@ -397,7 +419,7 @@ class GeminiCliAdapter(Adapter):
     def _disabled_skills(self, settings: dict) -> set[str]:
         block = as_dict(settings.get("skills"))
         raw = block.get("disabled")
-        return {str(v) for v in raw} if isinstance(raw, list) else set()
+        return {str(v).lower() for v in raw} if isinstance(raw, list) else set()
 
     def _skills(
         self,
@@ -423,7 +445,8 @@ class GeminiCliAdapter(Adapter):
             if key in claude_paths or file_sha256(path) in claude_digests:
                 shared_hits.append(path.parent.name)
             item = markdown_item("skill", path.parent.name, path, scope, self, source=source)
-            if item.name in disabled:
+            item_keys = {item.name.lower(), *(alias.lower() for alias in item.aliases)}
+            if item_keys & disabled:
                 item.enabled = False
                 item.always_loaded = False
                 item.est_tokens = 0
@@ -518,7 +541,10 @@ class GeminiCliAdapter(Adapter):
             hooks = as_dict(read_json(ext / "hooks" / "hooks.json", self))
             items += hook_items(hooks.get("hooks", hooks), "plugin", source=ext_name)
             ctx = manifest.get("contextFileName")
-            ctx_names = [ctx] if isinstance(ctx, str) else ctx if isinstance(ctx, list) else []
+            if ctx is None:
+                ctx_names = ["GEMINI.md"] if (ext / "GEMINI.md").is_file() else []
+            else:
+                ctx_names = [ctx] if isinstance(ctx, str) else ctx if isinstance(ctx, list) else []
             for entry in ctx_names:
                 if isinstance(entry, str) and entry.strip():
                     target = (ext / entry.strip()).resolve()
