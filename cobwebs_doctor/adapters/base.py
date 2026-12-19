@@ -7,6 +7,8 @@ were connected) to complete the inventory.
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import math
 import os
@@ -84,7 +86,11 @@ def _secret_name(path: Path) -> bool:
     if any(part.lower().startswith((".env", ".secrets")) for part in path.parts):
         return True
     name = path.name.lower()
-    return name.endswith((".credentials.json", "oauth-token")) or name in {"auth.json", "credentials.json"}
+    return (
+        "credentials" in name
+        or name.endswith((".credentials.json", "oauth-token", "oauth_creds.json", "oauth_token.json"))
+        or name in {"auth.json", "credentials.json", "google_accounts.json"}
+    )
 
 
 def is_secret_path(path: Path) -> bool:
@@ -140,6 +146,22 @@ def strip_jsonc(text: str) -> str:
     return trailing.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", text)
 
 
+def _iter_jsonl_stream(handle, adapter: Adapter) -> Iterator[dict]:
+    try:
+        for line in handle:
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                adapter.warn(f"{adapter.name}: skipped a malformed transcript line")
+                continue
+            if isinstance(record, dict):
+                yield record
+    except OSError as error:
+        adapter.warn(f"error while reading a transcript: {type(error).__name__}")
+
+
 def iter_jsonl(path: Path, adapter: Adapter) -> Iterator[dict]:
     """Yield the object records of a JSON Lines file, counting bad lines."""
     if is_secret_path(path):
@@ -150,19 +172,188 @@ def iter_jsonl(path: Path, adapter: Adapter) -> Iterator[dict]:
         adapter.warn(f"cannot open a transcript: {type(error).__name__}")
         return
     with handle:
+        yield from _iter_jsonl_stream(handle, adapter)
+
+
+def iter_jsonl_zst(path: Path, adapter: Adapter) -> Iterator[dict]:
+    """Yield the object records of a Zstandard-compressed JSONL file (Python >= 3.14)."""
+    if is_secret_path(path):
+        return
+    try:
+        from compression import zstd  # type: ignore[import-not-found]
+    except ImportError:
+        adapter.warn(f"{adapter.name}: skipped .jsonl.zst transcripts (compression.zstd requires Python 3.14+)")
+        return
+    try:
+        with zstd.open(path, "rb") as raw:
+            text = io.TextIOWrapper(raw, encoding="utf-8", errors="replace")
+            yield from _iter_jsonl_stream(text, adapter)
+    except Exception as error:  # ZstdError or OSError on corrupt/unreadable archives
+        adapter.warn(f"cannot read a .jsonl.zst transcript: {type(error).__name__}")
+
+
+def _strip_toml_comment(line: str) -> str:
+    quote = None
+    escaped = False
+    for index, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == "#":
+            return line[:index]
+    return line
+
+
+def _split_toml_path(text: str) -> list[str]:
+    parts: list[str] = []
+    current: list[str] = []
+    quote = None
+    escaped = False
+    for ch in text.strip():
+        if escaped:
+            current.append(ch)
+            escaped = False
+            continue
+        if quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+            else:
+                current.append(ch)
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == ".":
+            part = "".join(current).strip()
+            if part:
+                parts.append(part)
+            current = []
+        else:
+            current.append(ch)
+    part = "".join(current).strip()
+    if part:
+        parts.append(part)
+    return parts
+
+
+def _parse_toml_scalar(raw: str):
+    value = raw.strip()
+    if not value:
+        return ""
+    if value.startswith(('"""', "'''")):
+        delim = value[:3]
+        if len(value) >= 6 and value.endswith(delim):
+            return value[3:-3]
+        return value[3:]
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
         try:
-            for line in handle:
-                if not line.strip():
-                    continue
-                try:
-                    record = json.loads(line)
-                except (ValueError, RecursionError):
-                    adapter.warn(f"{adapter.name}: skipped a malformed transcript line")
-                    continue
-                if isinstance(record, dict):
-                    yield record
-        except OSError as error:
-            adapter.warn(f"error while reading a transcript: {type(error).__name__}")
+            return json.loads(value)
+        except ValueError:
+            return value[1:-1]
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1]
+    low = value.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if re.fullmatch(r"[+-]?\d+", value.replace("_", "")):
+        return int(value.replace("_", ""))
+    return value
+
+
+def _parse_toml_minimal(text: str) -> dict:
+    """Small stdlib TOML fallback for Python 3.10 (tables, strings, bools, ints)."""
+    root: dict = {}
+    table = root
+    lines = text.splitlines()
+    index = 0
+    while index < len(lines):
+        stripped = _strip_toml_comment(lines[index]).strip()
+        index += 1
+        if not stripped:
+            continue
+        if stripped.startswith("[") and stripped.endswith("]") and not stripped.startswith("[["):
+            keys = _split_toml_path(stripped[1:-1])
+            if not keys:
+                continue
+            table = root
+            for key in keys:
+                node = table.get(key)
+                if not isinstance(node, dict):
+                    node = {}
+                    table[key] = node
+                table = node
+            continue
+        if stripped.startswith("[[") and stripped.endswith("]]"):
+            continue
+        if "=" not in stripped:
+            raise ValueError("expected key = value")
+        key_text, raw = stripped.split("=", 1)
+        keys = _split_toml_path(key_text)
+        if not keys:
+            continue
+        value_text = raw.strip()
+        if value_text.startswith("[") and value_text.count("[") > value_text.count("]"):
+            depth = value_text.count("[") - value_text.count("]")
+            chunks = [value_text]
+            while index < len(lines) and depth > 0:
+                nxt = _strip_toml_comment(lines[index]).strip()
+                index += 1
+                depth += nxt.count("[") - nxt.count("]")
+                chunks.append(nxt)
+            value_text = " ".join(chunks)
+        elif value_text.startswith(('"""', "'''")):
+            delim = value_text[:3]
+            if value_text.count(delim) < 2:
+                chunks = [value_text]
+                while index < len(lines):
+                    nxt = lines[index]
+                    index += 1
+                    chunks.append(nxt)
+                    if delim in nxt:
+                        break
+                value_text = "\n".join(chunks)
+        target = table
+        for key in keys[:-1]:
+            node = target.get(key)
+            if not isinstance(node, dict):
+                node = {}
+                target[key] = node
+            target = node
+        target[keys[-1]] = _parse_toml_scalar(value_text)
+    return root
+
+
+def read_toml(path: Path, adapter: Adapter | None = None) -> dict | None:
+    """Parse a TOML file using ``tomllib`` (3.11+) or a minimal 3.10 fallback."""
+    text = read_text(path, adapter)
+    if not text.strip():
+        return None
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except ImportError:
+        try:
+            return _parse_toml_minimal(text)
+        except ValueError:
+            if adapter:
+                adapter.warn(f"malformed TOML in {path.name}")
+            return None
+    try:
+        return tomllib.loads(text)
+    except ValueError:
+        if adapter:
+            adapter.warn(f"malformed TOML in {path.name}")
+        return None
 
 
 #: marks a project known only by an agent's encoded folder name, not by its path
@@ -313,3 +504,59 @@ def rules_item(name: str, path: Path, scope: str, adapter: Adapter, seen: set[st
 def normalize_mcp(name: str) -> str:
     """The form of a server name as it appears inside a tool name."""
     return re.sub(r"[^A-Za-z0-9_-]", "_", name)
+
+
+HOOK_SCRIPT = re.compile(r"[^\s\"'/\\]+\.(?:py|sh|js|mjs|cjs|ts|ps1|cmd|bat|rb|vbs)\b", re.I)
+
+
+def hook_items(hooks, scope: str, source: str = "") -> list[Item]:
+    """Extract hook items (event, matcher, script basename) without keeping command lines."""
+    found: list[Item] = []
+    for event, groups in as_dict(hooks).items():
+        for group in groups if isinstance(groups, list) else []:
+            if not isinstance(group, dict):
+                continue
+            entries = group.get("hooks")
+            for hook in entries if isinstance(entries, list) else []:
+                if not isinstance(hook, dict):
+                    continue
+                scripts = HOOK_SCRIPT.findall(str(hook.get("command") or ""))
+                label = scripts[-1] if scripts else str(hook.get("type") or "command")
+                matcher = str(group.get("matcher") or "*")
+                name = f"{event}[{matcher}] {label}"
+                if source:
+                    name = f"{source}: {name}"
+                found.append(Item(kind="hook", name=name, scope=scope, source=source))
+    return found
+
+
+def file_sha256(path: Path) -> str:
+    """SHA-256 hex digest of a non-secret file, or '' when unreadable."""
+    if is_secret_path(path):
+        return ""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def claude_skill_fingerprints(home: Path, env: Mapping[str, str]) -> tuple[set[str], set[str]]:
+    """Resolved paths and SHA-256 digests of Claude Code user skills (for dedup notices)."""
+    roots = [home / ".claude"]
+    override = env.get("CLAUDE_CONFIG_DIR", "")
+    for part in (p.strip() for p in override.split(",") if p.strip()):
+        roots.append(Path(part).expanduser())
+    paths: set[str] = set()
+    digests: set[str] = set()
+    for root in roots:
+        folder = root / "skills"
+        if not folder.is_dir():
+            continue
+        for skill in folder.glob("*/SKILL.md"):
+            if skill.parent.name.startswith(".") or is_secret_path(skill):
+                continue
+            paths.add(path_key(skill))
+            digest = file_sha256(skill)
+            if digest:
+                digests.add(digest)
+    return paths, digests
