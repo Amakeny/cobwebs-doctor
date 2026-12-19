@@ -30,14 +30,16 @@ class TempDirTest(unittest.TestCase):
         self.addCleanup(holder.cleanup)
         self.tmp = Path(holder.name).resolve()
 
-    def copy_fixture(self, name: str) -> Path:
+    def copy_fixture(self, name: str, project: str = "project") -> Path:
         """Copy a fixture tree and fill in the paths that must be absolute."""
         target = self.tmp / name
         shutil.copytree(FIXTURES / name, target)
+        if project != "project":
+            (target / "project").rename(target / project)
         replacements = {
             "__ROOT__": (target / "root").as_posix(),
-            "__PROJECT__": (target / "project").as_posix(),
-            "__PROJECT_URI__": (target / "project").as_uri(),
+            "__PROJECT__": (target / project).as_posix(),
+            "__PROJECT_URI__": (target / project).as_uri(),
         }
         for path in target.rglob("*"):
             if path.is_file() and path.suffix in (".json", ".jsonl"):

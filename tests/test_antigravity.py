@@ -52,7 +52,7 @@ class AntigravityTest(TempDirTest):
         self.assertFalse(servers["off-server"].enabled)
         self.assertEqual(report.unmatched_usage, [{"kind": "subagent", "name": "helper", "uses": 1}])
         self.assertEqual(
-            sorted(self.items(report, "rules_file")), ["GEMINI.md (~/.gemini)", "project/GEMINI.md"]
+            sorted(self.items(report, "rules_file")), ["GEMINI.md (~/.gemini)", "project-1/GEMINI.md"]
         )
 
     def test_uncertainties_are_reported(self):

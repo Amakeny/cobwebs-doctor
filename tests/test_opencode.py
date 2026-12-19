@@ -78,7 +78,7 @@ class OpenCodeTest(TempDirTest):
         self.assertEqual(servers["idle-server"].verdict, "unused")
         self.assertFalse(servers["off-server"].enabled)
         self.assertEqual(self.items(report, "command")["ship"].verdict, "unknown")
-        self.assertEqual(sorted(self.items(report, "rules_file")), ["AGENTS.md", "project/AGENTS.md"])
+        self.assertEqual(sorted(self.items(report, "rules_file")), ["AGENTS.md", "project-1/AGENTS.md"])
         self.assertTrue(any("slash commands" in w for w in report.warnings))
 
     def test_claude_skills_can_be_switched_off(self):

@@ -4,8 +4,14 @@ Data roots: ``ANTIGRAVITY_DATA_DIR``, else ``~/.gemini/antigravity*``,
 ``~/.config/antigravity`` and the ACP homes that T3 Code creates. Transcripts
 are ``brain/<conversation>/.system_generated/logs/transcript.jsonl``.
 
-The logs have no dedicated skill tool: a skill is counted when its
-``SKILL.md`` is read. The protobuf conversation databases are not parsed.
+The logs have no dedicated skill tool: a skill is counted when a ``SKILL.md``
+under a ``skills`` folder is read. Only ``transcript.jsonl`` is read;
+``transcript_full.jsonl`` repeats the same records with their content. The
+protobuf conversation databases are not parsed.
+
+Shared settings next to a data root (``config/``, ``skills/``, ``GEMINI.md``)
+are read only when that folder is inside ``~/.gemini`` or T3 Code's Antigravity
+homes, so that a custom ``--root`` does not pull in its parent folder.
 """
 
 from __future__ import annotations
@@ -25,6 +31,7 @@ from .base import (
     as_dict,
     est_tokens,
     file_size,
+    is_within,
     iter_jsonl,
     markdown_item,
     mtime_since,
@@ -33,6 +40,7 @@ from .base import (
     read_json,
     register,
     rules_item,
+    token_count,
 )
 
 LOG = ".system_generated/logs/transcript.jsonl"
@@ -80,6 +88,14 @@ class AntigravityAdapter(Adapter):
     def detect(self) -> bool:
         return any((root / "brain").is_dir() or (root / "conversations").is_dir() for root in self.roots)
 
+    def _homes(self) -> list[tuple[Path, Path | None]]:
+        """Each data root with the folder of shared settings next to it, if that may be read."""
+        allowed = (self.home / ".gemini", self.home / ".t3" / "userdata" / "providers" / "antigravity")
+        return [
+            (root, root.parent if any(is_within(root.parent, folder) for folder in allowed) else None)
+            for root in self.roots
+        ]
+
     def _servers(self) -> dict[str, list[tuple[str, int]]]:
         """Server name to (tool name, schema size), from the tool folders an agent run leaves behind."""
         servers: dict[str, list[tuple[str, int]]] = {}
@@ -95,8 +111,9 @@ class AntigravityAdapter(Adapter):
     def _configured_servers(self) -> dict[str, bool]:
         """Server name to enabled flag, from the mcp_config.json files (names only)."""
         found: dict[str, bool] = {}
-        for root in self.roots:
-            for path in (root / "mcp_config.json", root.parent / "config" / "mcp_config.json"):
+        for root, home in self._homes():
+            shared = [home / "config" / "mcp_config.json"] if home else []
+            for path in (root / "mcp_config.json", *shared):
                 for name, entry in as_dict(as_dict(read_json(path, self)).get("mcpServers")).items():
                     found[str(name)] = not as_dict(entry).get("disabled")
         return found
@@ -158,11 +175,7 @@ class AntigravityAdapter(Adapter):
             if kind != "PLANNER_RESPONSE":
                 continue
             if not first_turn_seen:
-                total = sum(
-                    int(record[k])
-                    for k in ("input_tokens", "cache_read_tokens")
-                    if isinstance(record.get(k), (int, float))
-                )
+                total = sum(token_count(record.get(k)) for k in ("input_tokens", "cache_read_tokens"))
                 if total:
                     first_turn_seen = True
                     startup = None if started_before else total
@@ -195,14 +208,19 @@ class AntigravityAdapter(Adapter):
             return [("mcp_server", server)] if server else []
         if tool.startswith("mcp_"):
             rest = tool[4:]
-            server = next((s for s in servers if rest.startswith(s + "_")), rest.split("_", 1)[0])
+            # The tool name may spell "my-server" as "my_server"; report the configured name.
+            spellings = [(f, s) for s in servers for f in (s, normalize_mcp(s), re.sub(r"[^A-Za-z0-9]", "_", s))]
+            spellings.sort(key=lambda pair: len(pair[0]), reverse=True)
+            server = next((s for f, s in spellings if rest.startswith(f + "_")), rest.split("_", 1)[0])
             return [("mcp_server", server)] if server else []
         if tool == "invoke_subagent":
             agent = _text(args.get("TypeName"))
             return [("subagent", agent)] if agent else []
         if tool in READ_TOOLS:
-            match = SKILL_PATH.search(_text(args.get("Path") or args.get("AbsolutePath")))
-            return [("skill", match.group(1))] if match else []
+            path = _text(args.get("Path") or args.get("AbsolutePath"))
+            match = SKILL_PATH.search(path)
+            above = re.split(r"[/\\]+", path[: match.start()].lower()) if match else []
+            return [("skill", match.group(1))] if "skills" in above else []
         return []
 
     # --- inventory -----------------------------------------------------------
@@ -221,13 +239,13 @@ class AntigravityAdapter(Adapter):
         try:
             first = folder.relative_to(self.home).parts[0]
         except (ValueError, IndexError):
-            return folder.name
+            return "other home"
         return f"~/{first}"
 
     def _projects(self) -> dict[str, Path]:
         projects: dict[str, Path] = {}
-        for root in self.roots:
-            for record in sorted((root.parent / "config" / "projects").glob("*.json")):
+        for _root, home in self._homes():
+            for record in sorted((home / "config" / "projects").glob("*.json")) if home else []:
                 resources = as_dict(as_dict(read_json(record, self)).get("projectResources")).get("resources")
                 for resource in resources if isinstance(resources, list) else []:
                     uri = as_dict(resource).get("folderUri")
@@ -241,9 +259,11 @@ class AntigravityAdapter(Adapter):
         seen_rules: set[str] = set()
         # The user's own items come first, so they win over a built-in of the same name.
         items += self._skills(self.home / ".agents" / "skills", "user")
-        for root in self.roots:
-            home = root.parent
-            for folder in (root / "skills", home / "skills", home / "config" / "skills"):
+        for root, home in self._homes():
+            items += self._skills(root / "skills", "user")
+            if not home:
+                continue
+            for folder in (home / "skills", home / "config" / "skills"):
                 items += self._skills(folder, "user")
             installed = home / "config" / "plugins"
             for plugin in sorted(p for p in installed.iterdir() if p.is_dir()) if installed.is_dir() else []:
@@ -257,10 +277,14 @@ class AntigravityAdapter(Adapter):
             for plugin in sorted(shipped.glob("*/skills")) if shipped.is_dir() else []:
                 items += self._skills(plugin, "builtin")
         for project in self._projects().values():
+            own: list[Item] = []
             for folder in (project / ".agents" / "skills", project / ".agent" / "skills"):
-                items += self._skills(folder, "project")
+                own += self._skills(folder, "project")
             for name in ("GEMINI.md", "AGENTS.md"):
-                items += rules_item(f"{project.name}/{name}", project / name, "project", self, seen_rules)
+                own += rules_item(name, project / name, "project", self, seen_rules)
+            for item in own:
+                item.project = str(project)
+            items += own
 
         servers = self._servers()
         configured = self._configured_servers()

@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 TOP_ITEMS = 15
+TOP_UNMATCHED = 10
 
 
 def cell(value) -> str:
     return str(value).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
+def inline(value) -> str:
+    """One line of running text."""
+    return " ".join(str(value).split())
 
 
 def table(header: list[str], rows: list[list]) -> list[str]:
@@ -26,11 +32,12 @@ def title(name: str, report: dict) -> str:
 def render(snapshot: dict, changes: dict | None = None) -> str:
     days = snapshot["window_days"]
     agents = snapshot["agents"]
+    rare = snapshot["rare_threshold"]
+    tiers = f"\"rare\" means 1 to {rare - 1} uses." if rare > 1 else "No \"rare\" tier: one use counts as used."
     lines = [
         "# cobwebs-doctor report",
         "",
-        f"Generated {snapshot['generated_at']}. Window: last {days} days. "
-        f"\"rare\" means 1 to {snapshot['rare_threshold'] - 1} uses.",
+        f"Generated {snapshot['generated_at']}. Window: last {days} days. {tiers}",
         "",
         "## Summary",
         "",
@@ -76,12 +83,16 @@ def render(snapshot: dict, changes: dict | None = None) -> str:
         rows,
     )
     lines += [""]
+    if snapshot.get("projects"):
+        lines += ["## Projects", ""]
+        lines += table(["Label", "Folder"], [[k, v] for k, v in snapshot["projects"].items()])
+        lines += [""]
     lines += cobwebs(agents)
     lines += overhead(agents)
     lines += render_changes(changes)
 
     lines += ["## Warnings", ""]
-    warnings = [f"- {name}: {w}" for name, report in agents.items() for w in report.get("warnings", [])]
+    warnings = [f"- {name}: {inline(w)}" for name, report in agents.items() for w in report.get("warnings", [])]
     lines += warnings or ["None."]
     lines += [""]
     return "\n".join(lines)
@@ -99,7 +110,7 @@ def cobwebs(agents: dict) -> list[str]:
     if not found:
         return lines + ["No unused or rarely used items.", ""]
     with_paths = any(item.get("path") for _, item in found)
-    header = ["Agent", "Kind", "Name", "Scope", "Verdict", "Uses", "Tokens (estimated)"]
+    header = ["Agent", "Kind", "Name", "Scope", "Verdict", "Uses", "Always-loaded tokens (estimated)"]
     rows = []
     for name, item in found:
         row = [name, item["kind"], item["name"], item["scope"], item["verdict"], item["uses"], item["est_tokens"]]
@@ -153,10 +164,21 @@ def overhead(agents: dict) -> list[str]:
                 [[i["name"], i["kind"], i["scope"], i["verdict"], number(i["est_tokens"])] for i in heavy],
             )
             lines += [""]
+        lines += unmatched(report)
         blind = sorted({i["kind"] for i in report.get("items", []) if i["verdict"] == "unknown"})
         if blind:
             lines += [f"No usage signal (reported as \"unknown\", not as unused): {', '.join(blind)}.", ""]
     return lines
+
+
+def unmatched(report: dict) -> list[str]:
+    entries = report.get("unmatched_usage", [])
+    if not entries:
+        return []
+    shown = entries[:TOP_UNMATCHED]
+    title_line = f"Used, but not among this agent's installed items (top {len(shown)} of {len(entries)}):"
+    rows = [[e["kind"], e["name"], e["uses"]] for e in shown]
+    return [title_line, "", *table(["Kind", "Name", "Uses"], rows), ""]
 
 
 def render_changes(changes: dict | None) -> list[str]:
@@ -170,6 +192,9 @@ def render_changes(changes: dict | None) -> list[str]:
     lines += [""]
     for name, change in changes["agents"].items():
         lines += [f"### {name}", ""]
+        if change.get("removed_agent"):
+            lines += ["In the earlier snapshot, not in this run.", ""]
+            continue
         if change.get("new_agent"):
             lines += ["Not in the earlier snapshot.", ""]
             continue
@@ -182,6 +207,6 @@ def render_changes(changes: dict | None) -> list[str]:
         entries += [f"- Added {i['kind']} {i['name']}" for i in change["added"]]
         entries += [f"- Removed {i['kind']} {i['name']}" for i in change["removed"]]
         entries += [f"- {i['kind']} {i['name']}: {i['from']} to {i['to']}" for i in change["verdict_changes"]]
-        lines += entries or ["No changes."]
+        lines += [inline(e) for e in entries] or ["No changes."]
         lines += [""]
     return lines

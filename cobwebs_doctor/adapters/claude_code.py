@@ -21,6 +21,7 @@ from pathlib import Path
 
 from ..model import Item, SessionStat, UsageEvent
 from .base import (
+    ENCODED,
     MCP_APP_PREFIX,
     Adapter,
     add_project,
@@ -28,6 +29,7 @@ from .base import (
     est_tokens,
     file_size,
     frontmatter,
+    is_within,
     iter_jsonl,
     mtime_since,
     normalize_mcp,
@@ -36,6 +38,7 @@ from .base import (
     read_json,
     read_text,
     register,
+    token_count,
 )
 
 HEADLESS_ENTRYPOINTS = {"sdk-cli", "sdk-py", "sdk-ts"}
@@ -88,12 +91,8 @@ def _listing_chars(content: str, names: list[str]) -> dict[str, int]:
 
 
 def _startup_tokens(usage: dict) -> int:
-    total = 0
-    for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
-        value = usage.get(key)
-        if isinstance(value, (int, float)):
-            total += int(value)
-    return total
+    keys = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+    return sum(token_count(usage.get(key)) for key in keys)
 
 
 @register
@@ -130,7 +129,9 @@ class ClaudeCodeAdapter(Adapter):
                 if not mtime_since(path, since):
                     continue
                 parts = path.relative_to(base).parts
-                self._scan_file(path, len(parts) == 2, "subagents" in parts, since, scan)
+                is_main, is_sub = len(parts) == 2, "subagents" in parts
+                if is_main or is_sub:  # other .jsonl files (tool results and the like) are not transcripts
+                    self._scan_file(path, is_main, is_sub, since, scan)
         self._scan_since, self._scan_result = since, scan
         return scan
 
@@ -175,11 +176,11 @@ class ClaudeCodeAdapter(Adapter):
                         startup = _startup_tokens(usage)
                 if isinstance(message_id, str):
                     scan.seen_messages.add(message_id)
-                self._tool_calls(message, when, session_id, scan)
+                self._tool_calls(message, when, session_id, str(record.get("cwd") or ""), scan)
             elif kind == "attachment" and not record.get("isSidechain"):
                 interactive_main = is_main and entrypoint not in HEADLESS_ENTRYPOINTS
                 self._listing(record.get("attachment"), when, interactive_main, scan)
-        if start is None or not (is_main or is_sub):
+        if start is None:
             return
         scan.stats.append(
             SessionStat(
@@ -218,9 +219,10 @@ class ClaudeCodeAdapter(Adapter):
             return
         names = COMMAND_NAME.findall(content)
         if names and self._first_time(record, scan):
-            scan.events.extend(UsageEvent("command", n, when, session_id) for n in names)
+            folder = str(record.get("cwd") or "")
+            scan.events.extend(UsageEvent("command", n, when, session_id, folder) for n in names)
 
-    def _tool_calls(self, message: dict, when: datetime, session_id: str, scan: _Scan) -> None:
+    def _tool_calls(self, message: dict, when: datetime, session_id: str, folder: str, scan: _Scan) -> None:
         content = message.get("content")
         if not isinstance(content, list):
             return
@@ -246,7 +248,7 @@ class ClaudeCodeAdapter(Adapter):
                 if server and not server.startswith(MCP_APP_PREFIX):
                     event = ("mcp_server", server)
             if event:
-                scan.events.append(UsageEvent(event[0], event[1], when, session_id))
+                scan.events.append(UsageEvent(event[0], event[1], when, session_id, folder))
 
     def _listing(self, data, when: datetime, interactive_main: bool, scan: _Scan) -> None:
         if not isinstance(data, dict):
@@ -319,11 +321,11 @@ class ClaudeCodeAdapter(Adapter):
         seen_files: set[str] = set()
         for root in self.roots:
             user_files = [root / "CLAUDE.md", *self._markdown(root / "rules")]
-            rules += self._rules(user_files, "user", "", root, seen_files)
+            rules += self._rules(user_files, "user", root, seen_files)
 
         root_dirs = {path_key(r) for r in self.roots}
         for project in projects.values():
-            label = "~" if path_key(project) == path_key(self.home) else project.name
+            own: list[Item] = []  # skills, agents, commands and hooks of this project
             files = [project / "CLAUDE.md", project / "CLAUDE.local.md"]
             config = project / ".claude"
             if config.is_dir() and path_key(config) not in root_dirs:
@@ -331,15 +333,19 @@ class ClaudeCodeAdapter(Adapter):
                 for filename in ("settings.json", "settings.local.json"):
                     data = as_dict(read_json(config / filename, self))
                     settings.update(as_dict(data.get("skillOverrides")))
-                    items += self._hooks(data.get("hooks"), "project", "")
+                    own += self._hooks(data.get("hooks"), "project", "")
                 off = {k for k, v in settings.items() if v == "off"}
-                items += self._skills(config / "skills", "project", "", off)
-                items += self._agents(config / "agents", "project", "")
-                items += self._commands(config / "commands", "project", "", off)
+                own += self._skills(config / "skills", "project", "", off)
+                own += self._agents(config / "agents", "project", "")
+                own += self._commands(config / "commands", "project", "", off)
                 files += [config / "CLAUDE.md", *self._markdown(config / "rules")]
             for name in as_dict(as_dict(read_json(project / ".mcp.json", self)).get("mcpServers")):
                 mcp.append(self._mcp_item(name, "project"))
-            rules += self._rules(files, "project", label, project, seen_files)
+            found_rules = self._rules(files, "project", project, seen_files)
+            for item in own + found_rules:
+                item.project = str(project)
+            items += own
+            rules += found_rules
 
         items += self._builtins(items, plugin_names)
         items += self._merge_mcp(mcp)
@@ -628,9 +634,7 @@ class ClaudeCodeAdapter(Adapter):
             )
         return found
 
-    def _rules(
-        self, files: list[Path], scope: str, label: str, base: Path, seen: set[str]
-    ) -> list[Item]:
+    def _rules(self, files: list[Path], scope: str, base: Path, seen: set[str]) -> list[Item]:
         """Instruction files plus the files they pull in with ``@path``."""
         found = []
         queue = [(path, 0) for path in files]
@@ -653,7 +657,7 @@ class ClaudeCodeAdapter(Adapter):
             found.append(
                 Item(
                     kind="rules_file",
-                    name=f"{label}/{relative}" if label else relative,
+                    name=relative,
                     scope=scope,
                     path=str(path),
                     always_loaded=True,
@@ -668,16 +672,21 @@ class ClaudeCodeAdapter(Adapter):
                     linked = self.home / target[1:].lstrip("/\\")
                 else:
                     linked = path.parent / target
-                if not str(linked).startswith(("\\\\", "//")):
+                if str(linked).startswith(("\\\\", "//")):
+                    continue
+                # An import must not be a way to make the tool read any file on the machine.
+                if is_within(linked, base) or is_within(linked, self.home):
                     queue.append((linked, depth + 1))
+                else:
+                    self.warn("skipped an @import that points outside the project and the home folder")
         return found
 
     def _memory(self, projects: dict[str, Path]) -> list[Item]:
         def encode(path: str) -> str:
-            return re.sub(r"[^A-Za-z0-9]", "-", path)
+            return re.sub(r"[^A-Za-z0-9]", "-", path).lower()
 
-        labels = {encode(str(p)).lower(): p.name for p in projects.values()}
-        home = encode(str(self.home))
+        known = {encode(str(p)): str(p) for p in projects.values()}
+        known.setdefault(encode(str(self.home)), str(self.home))
         found = []
         seen: set[str] = set()
         for root in self.roots:
@@ -687,15 +696,13 @@ class ClaudeCodeAdapter(Adapter):
                     continue
                 seen.add(key)
                 folder = path.parent.parent.name
-                label = labels.get(folder.lower())
-                if not label:
-                    label = "~" + folder[len(home):] if folder.lower().startswith(home.lower()) else folder
                 head = "".join(read_text(path, self).splitlines(True)[:MEMORY_LOADED_LINES])
                 found.append(
                     Item(
                         kind="memory_file",
-                        name=f"{label}/MEMORY.md",
+                        name="MEMORY.md",
                         scope="project",
+                        project=known.get(folder.lower()) or ENCODED + folder,
                         path=str(path),
                         always_loaded=True,
                         size_bytes=file_size(path),

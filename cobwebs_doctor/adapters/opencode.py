@@ -5,9 +5,10 @@ Data root: ``OPENCODE_DATA_DIR``, else ``$XDG_DATA_HOME/opencode`` or
 ``$XDG_CONFIG_HOME/opencode`` or ``~/.config/opencode``.
 
 Only the ``session_v2``, ``session_message`` and ``session_part`` tables are
-queried, read-only, and only for names, ids, times and token counts
-(``json_extract``), so message text never leaves the database. The same files
-hold credential tables, which are never touched.
+queried, read-only, for names, ids, times and token counts (``json_extract``).
+The one other value read is the source of a Code Mode ``execute`` call: it is
+searched for server names on the spot and not kept. The same database files hold
+credential tables, which are never touched.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from .base import (
     Adapter,
     add_project,
     as_dict,
+    env_flag,
     file_size,
     markdown_item,
     normalize_mcp,
@@ -31,35 +33,75 @@ from .base import (
     read_json,
     register,
     rules_item,
+    token_count,
 )
 
 #: a JSON value out of a ``data`` column, NULL when the column is not valid JSON
 VALUE = "CASE WHEN json_valid(data) THEN json_extract(data, '{}') END"
 
+#: rows from the window on; times are milliseconds, seconds or (rarely) text, which Python checks
+SINCE_SQL = (
+    "CASE WHEN typeof(time_created) = 'text' THEN 1 "
+    "WHEN time_created > 100000000000 THEN time_created >= :ms ELSE time_created >= :s END"
+)
 SESSION_SQL = "SELECT id, parent_id, fork_session_id, time_created, directory FROM session_v2"
+ORIGINALS_SQL = (
+    "SELECT session_id, seq, time_created FROM session_message WHERE session_id IN "
+    f"(SELECT fork_session_id FROM session_v2 WHERE fork_session_id IS NOT NULL) AND {SINCE_SQL}"
+)
 MESSAGE_SQL = (
     "SELECT id, session_id, type, seq, time_created, "
     f"{VALUE.format('$.tokens.input')}, {VALUE.format('$.tokens.cache.read')}, "
     f"{VALUE.format('$.tokens.cache.write')}, "
     f"CASE WHEN type = 'compaction' THEN {VALUE.format('$.status')} END "
-    "FROM session_message ORDER BY time_created, session_id, seq"
+    f"FROM session_message WHERE {SINCE_SQL} ORDER BY time_created, session_id, seq"
 )
 PART_SQL = (
     "SELECT message_id, session_id, call_id, time_created, "
     f"{VALUE.format('$.name')}, {VALUE.format('$.state.input.id')}, {VALUE.format('$.state.input.name')}, "
     f"{VALUE.format('$.state.input.agent')}, {VALUE.format('$.state.input.subagent_type')}, "
     f"CASE WHEN {VALUE.format('$.name')} = 'execute' THEN {VALUE.format('$.state.input.code')} END "
-    "FROM session_part WHERE type = 'tool' AND time_created >= ?"
+    f"FROM session_part WHERE type = 'tool' AND {SINCE_SQL}"
 )
+#: tools that ship with OpenCode; their names must not be read as "<server>_<tool>"
+BUILTIN_TOOLS = frozenset(
+    "read write edit patch apply_patch shell bash grep glob list webfetch web_fetch websearch web_search codesearch "
+    "todowrite todoread task subagent skill question execute lsp plan_enter plan_exit invalid".split()
+)
+#: ``tools.name`` or ``tools["name"]`` in Code Mode source. Comments and strings are
+#: matched too, so that a mention inside them is not counted.
+CODE_TOKEN = re.compile(
+    r"""\btools\s*\??\.\s*([A-Za-z_$][\w$-]*)
+      | \btools\s*\[\s*(["'`])([\w.-]+)\2\s*\]
+      | //[^\n]* | /\*.*?\*/
+      | "(?:\\.|[^"\\\n])*" | '(?:\\.|[^'\\\n])*' | `(?:\\.|[^`\\])*`
+    """,
+    re.X | re.S,
+)
+
+
+def code_names(code: str) -> tuple[str, ...]:
+    """The names that Code Mode source takes from ``tools``."""
+    found = {m.group(1) or m.group(3) for m in CODE_TOKEN.finditer(code)}
+    return tuple(sorted(name for name in found if name))
+
+
+def plugin_name(entry: str) -> str:
+    """A config entry may be a path or a URL; keep only what names the plugin."""
+    if re.match(r"(\.|/|~|file:|[A-Za-z]:|\\)", entry):
+        last = re.split(r"[/\\]+", entry.rstrip("/\\"))[-1]
+        return re.sub(r"\.(js|ts|mjs)$", "", last) or "local plugin"
+    return re.sub(r"//[^/@]*@", "//", entry)
 
 
 @dataclass
 class _Call:
     tool: str
     target: str  # skill or agent name for those tools
-    code: str  # Code Mode source, to see which servers it calls
+    code_names: tuple[str, ...]  # what a Code Mode call takes from ``tools``
     when: datetime
     session_id: str
+    directory: str
 
 
 @dataclass
@@ -81,6 +123,7 @@ class OpenCodeAdapter(Adapter):
         super().__init__(*args, **kwargs)
         self._scan_since: datetime | None = None
         self._scan_result = _Scan()
+        self._configs: dict[Path, list[dict]] = {}
 
     def default_roots(self) -> list[Path]:
         base = self.env.get("XDG_DATA_HOME")
@@ -125,16 +168,17 @@ class OpenCodeAdapter(Adapter):
     def _scan_database(self, connection, since, scan: _Scan, seen_sessions: set, seen_calls: set) -> None:
         sessions = {row[0]: row for row in connection.execute(SESSION_SQL) if row[0] not in seen_sessions}
         seen_sessions.update(sessions)
-        messages = connection.execute(MESSAGE_SQL).fetchall()
+        window = {"s": since.timestamp(), "ms": since.timestamp() * 1000}
 
         # A fork starts with copies of its parent's messages (same sequence number and time).
         originals: dict[str, set] = {}
-        for _id, session_id, _type, seq, created, *_ in messages:
+        for session_id, seq, created in connection.execute(ORIGINALS_SQL, window):
             originals.setdefault(session_id, set()).add((seq, created))
 
         copied: set[str] = set()
         active: dict[str, dict] = {}
-        for message_id, session_id, kind, seq, created, tokens_in, cache_read, cache_write, status in messages:
+        for row in connection.execute(MESSAGE_SQL, window):
+            message_id, session_id, kind, seq, created, tokens_in, cache_read, cache_write, status = row
             session = sessions.get(session_id)
             if session is None:
                 continue
@@ -149,7 +193,7 @@ class OpenCodeAdapter(Adapter):
             if kind == "compaction" and status != "failed":
                 state["compactions"] += 1
             elif kind == "assistant" and state["startup"] is None:
-                total = sum(int(v) for v in (tokens_in, cache_read, cache_write) if isinstance(v, (int, float)))
+                total = sum(token_count(v) for v in (tokens_in, cache_read, cache_write))
                 state["startup"] = total or None
 
         for session_id, state in active.items():
@@ -168,10 +212,12 @@ class OpenCodeAdapter(Adapter):
                 )
             )
 
-        for row in connection.execute(PART_SQL, (int(since.timestamp() * 1000),)):
+        for row in connection.execute(PART_SQL, window):
             message_id, session_id, call_id, created, tool, skill_id, skill_name, agent, agent_type, code = row
             when = parse_time(created)
-            if message_id in copied or session_id not in sessions or when is None or not isinstance(tool, str):
+            if message_id in copied or session_id not in sessions or when is None or when < since:
+                continue
+            if not isinstance(tool, str):
                 continue
             if call_id:
                 if call_id in seen_calls:
@@ -182,7 +228,8 @@ class OpenCodeAdapter(Adapter):
                 target = skill_id or skill_name or ""
             elif tool in ("subagent", "task"):
                 target = agent or agent_type or ""
-            scan.calls.append(_Call(tool, str(target), str(code or ""), when, session_id))
+            directory = str(sessions[session_id][4] or "")
+            scan.calls.append(_Call(tool, str(target), code_names(str(code or "")), when, session_id, directory))
 
     def sessions(self, since: datetime) -> list[SessionStat]:
         return self._scan(since).stats
@@ -193,7 +240,7 @@ class OpenCodeAdapter(Adapter):
             {normalize_mcp(i.name) for i in self._inventory_mcp(scan.projects)}, key=len, reverse=True
         )
         events: list[UsageEvent] = []
-        code_mode = False
+        code_mode = prefix_matched = False
         for call in scan.calls:
             found: list[tuple[str, str]] = []
             if call.tool == "skill" and call.target:
@@ -202,15 +249,16 @@ class OpenCodeAdapter(Adapter):
                 found.append(("subagent", call.target))
             elif call.tool == "execute":
                 code_mode = True
-                for server in servers:
-                    if re.search(rf"\btools(?:\.|\[[\"']){re.escape(server)}(?![\w-])", call.code):
-                        found.append(("mcp_server", server))
-            else:
+                found += [("mcp_server", server) for server in servers if server in call.code_names]
+            elif call.tool not in BUILTIN_TOOLS:
                 # An MCP tool is called "<server>_<tool>".
                 server = next((s for s in servers if call.tool.startswith(s + "_")), None)
                 if server:
+                    prefix_matched = True
                     found.append(("mcp_server", server))
-            events += [UsageEvent(kind, name, call.when, call.session_id) for kind, name in found]
+            events += [UsageEvent(kind, name, call.when, call.session_id, call.directory) for kind, name in found]
+        if prefix_matched:
+            self.warn("MCP calls are matched by tool name prefix; a plugin tool with the same prefix counts too")
         if code_mode and servers:
             self.warn("MCP calls made through Code Mode are read from the code and may be incomplete")
         if scan.forks:
@@ -220,7 +268,9 @@ class OpenCodeAdapter(Adapter):
     # --- inventory -----------------------------------------------------------
 
     def _config_files(self, folder: Path) -> list[dict]:
-        found = []
+        if folder in self._configs:
+            return self._configs[folder]
+        found = self._configs[folder] = []
         for name in ("opencode.json", "opencode.jsonc"):
             data = read_json(folder / name, self, comments=True)
             if isinstance(data, dict):
@@ -301,14 +351,14 @@ class OpenCodeAdapter(Adapter):
         for key in ("plugin", "plugins"):
             entries = config.get(key)
             if isinstance(entries, list):
-                items += [Item(kind="plugin", name=e, scope=scope) for e in entries if isinstance(e, str)]
+                items += [Item(kind="plugin", name=plugin_name(e), scope=scope) for e in entries if isinstance(e, str)]
         return items
 
     def inventory(self) -> list[Item]:
         scan = self._scan_result
-        claude_off = self.env.get("OPENCODE_DISABLE_CLAUDE_CODE")
-        skills_off = claude_off or self.env.get("OPENCODE_DISABLE_CLAUDE_CODE_SKILLS")
-        rules_off = claude_off or self.env.get("OPENCODE_DISABLE_CLAUDE_CODE_PROMPT")
+        claude_off = env_flag(self.env, "OPENCODE_DISABLE_CLAUDE_CODE")
+        skills_off = claude_off or env_flag(self.env, "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS")
+        rules_off = claude_off or env_flag(self.env, "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT")
         seen_rules: set[str] = set()
 
         items = self._config_folder(self.config_dir, "user")
@@ -324,16 +374,19 @@ class OpenCodeAdapter(Adapter):
         items += rules_item(global_rules.name, global_rules, "user", self, seen_rules)
 
         for project in scan.projects.values():
-            items += self._config_folder(project / ".opencode", "project")
+            own = self._config_folder(project / ".opencode", "project")
             for config in self._config_files(project) + self._config_files(project / ".opencode"):
-                items += self._declared(config, "project")
-            items += self._skills(project / ".agents" / "skills", "project")
+                own += self._declared(config, "project")
+            own += self._skills(project / ".agents" / "skills", "project")
             if not skills_off:
-                items += self._skills(project / ".claude" / "skills", "project")
+                own += self._skills(project / ".claude" / "skills", "project")
             rules = project / "AGENTS.md"
             if not rules.is_file() and not rules_off:
                 rules = project / "CLAUDE.md"
-            items += rules_item(f"{project.name}/{rules.name}", rules, "project", self, seen_rules)
+            own += rules_item(rules.name, rules, "project", self, seen_rules)
+            for item in own:
+                item.project = str(project)
+            items += own
 
         servers = self._inventory_mcp(scan.projects)
         items += servers

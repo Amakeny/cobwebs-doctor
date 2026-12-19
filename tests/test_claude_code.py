@@ -1,4 +1,5 @@
 import json
+import re
 
 from cobwebs_doctor import core
 from cobwebs_doctor.adapters.claude_code import ClaudeCodeAdapter
@@ -88,7 +89,8 @@ class ClaudeCodeTest(TempDirTest):
     def test_rules_and_memory(self):
         report = self.scan()
         rules = self.items(report, "rules_file")
-        self.assertEqual(sorted(rules), ["CLAUDE.md", "RULES.md", "project/CLAUDE.md"])
+        names = sorted(re.sub(r"^project-\d+/", "project-N/", name) for name in rules)
+        self.assertEqual(names, ["CLAUDE.md", "RULES.md", "project-N/CLAUDE.md"])
         self.assertEqual(rules["CLAUDE.md"].verdict, "unknown")
         memory = self.items(report, "memory_file")
         self.assertEqual(len(memory), 1)

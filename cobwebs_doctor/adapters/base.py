@@ -80,13 +80,21 @@ class Adapter:
 # --- helpers ----------------------------------------------------------------
 
 
-def is_secret_path(path: Path) -> bool:
+def _secret_name(path: Path) -> bool:
+    if any(part.lower().startswith((".env", ".secrets")) for part in path.parts):
+        return True
     name = path.name.lower()
-    return (
-        name.startswith((".env", ".secrets"))
-        or name.endswith((".credentials.json", "oauth-token"))
-        or name in {"auth.json", "credentials.json"}
-    )
+    return name.endswith((".credentials.json", "oauth-token")) or name in {"auth.json", "credentials.json"}
+
+
+def is_secret_path(path: Path) -> bool:
+    """True when the path, or what a link in it points to, looks like a secret store."""
+    if _secret_name(path):
+        return True
+    try:
+        return _secret_name(Path(os.path.realpath(path)))
+    except (OSError, ValueError):
+        return True
 
 
 def read_text(path: Path, adapter: Adapter | None = None, limit: int = MAX_TEXT_BYTES) -> str:
@@ -157,8 +165,32 @@ def iter_jsonl(path: Path, adapter: Adapter) -> Iterator[dict]:
             adapter.warn(f"error while reading a transcript: {type(error).__name__}")
 
 
+#: marks a project known only by an agent's encoded folder name, not by its path
+ENCODED = "encoded:"
+
+
+def is_within(path: Path, folder: Path) -> bool:
+    """True when ``path``, with links resolved, lies in ``folder``."""
+    inner, outer = path_key(path), path_key(folder)
+    return inner == outer or inner.startswith(outer.rstrip("/\\") + os.sep)
+
+
+def token_count(value) -> int:
+    """A token count from a transcript; anything that is not a plain number is 0."""
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+
+def env_flag(env: Mapping[str, str], name: str) -> bool:
+    return env.get(name, "").strip().lower() not in ("", "0", "false", "no", "off")
+
+
 def open_sqlite_readonly(path: Path) -> sqlite3.Connection:
-    """Open a SQLite database so that nothing can be written to it."""
+    """Open a SQLite database so that nothing can be written to it.
+
+    For a live database in WAL mode, SQLite may still need to create its
+    ``-shm`` sidecar; in a folder without write access opening can then fail,
+    which callers report as a warning.
+    """
     connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
     connection.execute("PRAGMA query_only = ON")
     return connection

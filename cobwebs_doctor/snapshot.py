@@ -51,6 +51,20 @@ def load(path: Path) -> dict | None:
     return data
 
 
+def load_labels(folder: Path) -> dict:
+    """The project label mapping (path hash to label) of earlier runs."""
+    try:
+        data = json.loads((folder / "projects.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_labels(folder: Path, labels: dict) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "projects.json").write_text(json.dumps(labels, indent=1), encoding="utf-8")
+
+
 def latest_before(folder: Path, date: str) -> dict | None:
     """The newest readable snapshot from an earlier day than ``date`` (YYYY-MM-DD)."""
     for path in reversed(history(folder)):

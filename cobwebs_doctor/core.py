@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import os
 import statistics
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
+from pathlib import Path
+from typing import Callable
 
-from .adapters.base import Adapter
+from .adapters.base import Adapter, path_key
+from .labels import ProjectLabels
 from .model import VERDICTS, AgentReport, Item, Snapshot, UsageEvent
 
 CATEGORIES = {
@@ -24,14 +29,24 @@ TARGETS = {
     "mcp_server": ("mcp_server",),
 }
 COMPONENT_KINDS = ("skill", "command", "subagent", "mcp_server")
+#: kinds that exist separately in each project that defines them
+PER_PROJECT = ("skill", "command", "subagent", "rules_file", "memory_file")
+FILE_KINDS = ("rules_file", "memory_file")
 
 
-def scan(adapters: list[Adapter], days: int = 30, rare: int = 3, now: datetime | None = None) -> Snapshot:
+def scan(
+    adapters: list[Adapter],
+    days: int = 30,
+    rare: int = 3,
+    now: datetime | None = None,
+    labels: ProjectLabels | None = None,
+) -> Snapshot:
+    labels = labels or ProjectLabels()
     now = now or datetime.now(timezone.utc)
     snapshot = Snapshot(generated_at=now.isoformat(timespec="seconds"), window_days=days, rare_threshold=rare)
     for adapter in adapters:
         try:
-            report = evaluate(adapter, now - timedelta(days=days), rare)
+            report = evaluate(adapter, now - timedelta(days=days), rare, labels)
         except Exception as error:  # one broken agent must not take the report down
             adapter.warn(f"{adapter.name}: scan failed ({type(error).__name__}: {error})")
             report = AgentReport(agent=adapter.name, experimental=adapter.experimental, warnings=adapter.warnings)
@@ -39,12 +54,14 @@ def scan(adapters: list[Adapter], days: int = 30, rare: int = 3, now: datetime |
     return snapshot
 
 
-def evaluate(adapter: Adapter, since: datetime, rare: int) -> AgentReport:
+def evaluate(adapter: Adapter, since: datetime, rare: int, labels: ProjectLabels | None = None) -> AgentReport:
+    labels = labels or ProjectLabels()
     events = adapter.usage(since)
     stats = adapter.sessions(since)
     items = unique_items(adapter.inventory())
-    unmatched = assign_usage(items, events)
+    unmatched = assign_usage(items, events, adapter.warn)
     assign_verdicts(items, adapter.usage_kinds, rare)
+    apply_labels(items, labels.assign((i.project for i in items if i.project), adapter.home))
     items.sort(key=lambda i: (i.kind, i.name.lower()))
 
     counts = {verdict: sum(1 for i in items if i.verdict == verdict and i.enabled) for verdict in VERDICTS}
@@ -72,62 +89,115 @@ def evaluate(adapter: Adapter, since: datetime, rare: int) -> AgentReport:
 
 
 def unique_items(items: list[Item]) -> list[Item]:
-    """Keep one item per (kind, name); files that merely share a label get a suffix."""
+    """One item per (kind, name), or per project for the kinds each project has its own copy of.
+
+    A user-level or plugin skill, command or agent hides a project one of the same name.
+    """
+    shared = {(i.kind, i.name) for i in items if not i.project}
     result: list[Item] = []
-    seen: dict[tuple[str, str], Item] = {}
+    seen: dict[tuple[str, str, str], Item] = {}
     for item in items:
-        key = (item.kind, item.name)
+        if item.project and item.kind not in FILE_KINDS and (item.kind, item.name) in shared:
+            continue
+        project = item.project if item.kind in PER_PROJECT else ""
+        key = (item.kind, item.name, project)
         if key in seen:
-            if item.kind not in ("rules_file", "memory_file") or item.path == seen[key].path:
+            if item.kind not in FILE_KINDS or item.path == seen[key].path:
                 continue
             number = 2
-            while (item.kind, f"{item.name} #{number}") in seen:
+            while (item.kind, f"{item.name} #{number}", project) in seen:
                 number += 1
             item.name = f"{item.name} #{number}"
-            key = (item.kind, item.name)
+            key = (item.kind, item.name, project)
         seen[key] = item
         result.append(item)
     return result
 
 
-def assign_usage(items: list[Item], events: list[UsageEvent]) -> list[dict]:
+def apply_labels(items: list[Item], labels: dict[str, str]) -> None:
+    """Put the anonymous project label into names that need it, and drop the folder itself."""
+    copies: dict[tuple[str, str], int] = {}
+    for item in items:
+        copies[(item.kind, item.name)] = copies.get((item.kind, item.name), 0) + 1
+    for item in items:
+        if not item.project:
+            continue
+        label = labels[item.project]
+        if item.kind in FILE_KINDS:
+            item.name = f"{label}/{item.name}"
+        elif copies[(item.kind, item.name)] > 1:
+            item.name = f"{label}:{item.name}"
+        item.project = label
+
+
+@lru_cache(maxsize=4096)
+def _folder_key(folder: str) -> str:
+    return path_key(Path(folder))
+
+
+def _in_project(items: list[Item], folder: str) -> list[Item]:
+    """The items of the closest project that contains ``folder``."""
+    if not folder:
+        return []
+    where = _folder_key(folder)
+    inside = [
+        (len(_folder_key(i.project)), i)
+        for i in items
+        if i.project and (where == _folder_key(i.project) or where.startswith(_folder_key(i.project) + os.sep))
+    ]
+    longest = max((length for length, _ in inside), default=0)
+    return [i for length, i in inside if length == longest]
+
+
+def assign_usage(items: list[Item], events: list[UsageEvent], warn: Callable[[str], None] | None = None) -> list[dict]:
     """Count events on items. Returns the usage that matches nothing installed."""
-    exact: dict[tuple[str, str], Item] = {}
-    alias: dict[tuple[str, str], Item] = {}
+    exact: dict[tuple[str, str], list[Item]] = {}
+    alias: dict[tuple[str, str], list[Item]] = {}
     short: dict[tuple[str, str], list[Item]] = {}
     for item in items:
-        exact[(item.kind, item.name)] = item
+        exact.setdefault((item.kind, item.name), []).append(item)
         for name in item.aliases:
-            alias.setdefault((item.kind, name), item)
+            alias.setdefault((item.kind, name), []).append(item)
         if item.kind in ("skill", "command") and ":" in item.name:
             short.setdefault((item.kind, item.name.rsplit(":", 1)[1]), []).append(item)
 
-    def find(event: UsageEvent) -> Item | None:
+    def find(event: UsageEvent) -> list[Item]:
         kinds = TARGETS.get(event.kind, (event.kind,))
         for table in (exact, alias):
             for kind in kinds:
-                if (kind, event.name) in table:
-                    return table[(kind, event.name)]
+                found = table.get((kind, event.name))
+                if found:
+                    return found
         matches = [item for kind in kinds for item in short.get((kind, event.name), [])]
-        return matches[0] if len(matches) == 1 else None
+        return matches if len({item.name for item in matches}) == 1 else []
 
     latest: dict[int, datetime] = {}
     unmatched: dict[tuple[str, str], int] = {}
     for event in events:
-        item = find(event)
-        if item is None:
+        found = find(event)
+        if not found:
             unmatched[(event.kind, event.name)] = unmatched.get((event.kind, event.name), 0) + 1
             continue
-        item.uses += 1
-        previous = latest.get(id(item))
-        if previous is None or event.timestamp > previous:
-            latest[id(item)] = event.timestamp
+        if len(found) > 1:
+            own = _in_project(found, event.project)
+            if own:
+                found = own[:1]
+            elif all(i.project for i in found) and len({i.name for i in found}) == 1:
+                if warn:
+                    warn("a use of a name that several projects define could not be placed; it counts for each")
+            else:
+                found = found[:1]
+        for item in found:
+            item.uses += 1
+            previous = latest.get(id(item))
+            if previous is None or event.timestamp > previous:
+                latest[id(item)] = event.timestamp
     for item in items:
         if id(item) in latest:
             item.last_used = latest[id(item)].isoformat(timespec="seconds")
 
     # A plugin is used as much as the things it ships.
-    for plugin in (i for i in items if i.kind == "plugin"):
+    for plugin in (i for i in items if i.kind == "plugin" and i.source):
         parts = [i for i in items if i.source == plugin.source and i.kind in COMPONENT_KINDS]
         plugin.uses = sum(i.uses for i in parts)
         plugin.last_used = max((i.last_used for i in parts if i.last_used), default=None)
@@ -191,6 +261,8 @@ def diff(previous: dict, current: dict) -> dict:
         "agents": {},
     }
     before_agents = previous.get("agents", {})
+    for name in sorted(before_agents.keys() - current.get("agents", {}).keys()):
+        result["agents"][name] = {"removed_agent": True}
     for name, report in current.get("agents", {}).items():
         if name not in before_agents:
             result["agents"][name] = {"new_agent": True}

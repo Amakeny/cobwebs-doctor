@@ -40,6 +40,8 @@ class Item:
     enabled: bool = True
     source: str = ""  # plugin name, when the item ships in a plugin
     aliases: tuple[str, ...] = ()  # other names that transcripts use for this item
+    #: folder of the project the item belongs to; replaced by an anonymous label before output
+    project: str = ""
     uses: int = 0
     last_used: str | None = None
     verdict: str = "unknown"
@@ -51,6 +53,7 @@ class UsageEvent:
     name: str
     timestamp: datetime
     session_id: str
+    project: str = ""  # folder the session ran in, when the agent records it
 
 
 @dataclass
@@ -81,6 +84,7 @@ class Snapshot:
     window_days: int
     rare_threshold: int
     agents: dict[str, AgentReport] = field(default_factory=dict)
+    projects: dict[str, str] = field(default_factory=dict)  # label to folder, only with --show-paths
     schema_version: int = SCHEMA_VERSION
 
     def to_dict(self) -> dict:

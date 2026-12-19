@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -11,6 +12,7 @@ from pathlib import Path
 
 from . import __version__, core, report_md, snapshot
 from .adapters import REGISTRY
+from .labels import ProjectLabels
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -23,13 +25,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--days", type=positive, default=30, help="usage window (default: 30)")
     parser.add_argument("--agents", help=f"comma separated, from: {', '.join(sorted(REGISTRY))} (default: all found)")
     parser.add_argument("--out", type=Path, help="write report.md / report.json here (default: print to stdout)")
-    parser.add_argument("--format", default="md,json", help="md, json or both (default: md,json)")
+    parser.add_argument(
+        "--format",
+        help="md, json or md,json (default: both). Without --out only one is printed: Markdown, unless json alone",
+    )
     parser.add_argument("--rare", type=positive, default=3, help="uses needed to count as used (default: 3)")
     parser.add_argument("--root", action="append", default=[], metavar="AGENT=PATH", help="override a data root")
     history = parser.add_mutually_exclusive_group()
     history.add_argument("--snapshot-dir", type=Path, help="where the snapshot history lives")
     history.add_argument("--no-snapshot", action="store_true", help="do not record this run")
-    parser.add_argument("--show-paths", action="store_true", help="include file paths (home shown as ~)")
+    parser.add_argument(
+        "--show-paths", action="store_true", help="include file paths and project folders (home shown as ~)"
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 
@@ -41,19 +48,68 @@ def positive(text: str) -> int:
     return value
 
 
-def redact(data: dict, home: Path, show_paths: bool) -> dict:
-    """Show the home directory as ~ everywhere, and drop paths unless asked for."""
-    variants = {str(home), home.as_posix()}
-    pattern = re.compile("|".join(re.escape(v) for v in sorted(variants, key=len, reverse=True)) + r"(?![\w.-])", re.I)
+UUID = re.compile(r"(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])", re.I)
+#: absolute paths: quoted ones up to the closing quote, bare ones up to the end of the text
+QUOTED_PATH = re.compile(r"""(['"])(?:file:|[A-Za-z]:[\\/]|\\\\|/)(?:(?!\1).)*\1""")
+BARE_PATH = re.compile(
+    r"""(?:file:/+|(?<![A-Za-z0-9])[A-Za-z]:[\\/]|\\\\(?=\w)|(?<![\w.~<>:/\\-])/(?=[\w.@-]+/))[^'"<>|\n]*"""
+)
+#: paths under home name project folders too; item names keep "~/CLAUDE.md", other text does not
+HOME_RELATIVE = re.compile(r"""~[\\/]+[^'"<>|\n]*""")
+#: Claude Code's encoded project folder names, such as C--work-app
+SLUG = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]--[A-Za-z0-9][A-Za-z0-9._-]*")
 
-    def clean(text: str) -> str:
-        return pattern.sub("~", text) if len(str(home)) > 1 else text
+
+#: a folder prefix on a skill name, up to the colon
+NESTED = re.compile(r"^[^:]*[\\/][^:]*:")
+
+
+def home_pattern(home: Path) -> re.Pattern | None:
+    """Every spelling of the home directory that can turn up in a file or message."""
+    plain = str(home)
+    if len(plain) <= 1:
+        return None
+    variants = {plain, home.as_posix(), plain.replace("\\", "\\\\"), re.sub(r"[^A-Za-z0-9]", "-", plain)}
+    if home.is_absolute():
+        variants.add(home.as_uri())
+    joined = "|".join(re.escape(v) for v in sorted(variants, key=len, reverse=True))
+    return re.compile(f"(?:{joined})(?![A-Za-z0-9_])", re.I)
+
+
+def redact(data: dict, home: Path, show_paths: bool) -> dict:
+    """Make the snapshot safe to share: home as ~, and no paths or account ids unless asked for."""
+    pattern = home_pattern(home)
+
+    def clean(text: str, is_name: bool = False) -> str:
+        if pattern:
+            text = pattern.sub("~", text)
+        text = UUID.sub(lambda m: "connector-" + hashlib.sha256(m.group(0).lower().encode()).hexdigest()[:6], text)
+        if not show_paths:
+            text = QUOTED_PATH.sub("<path>", text)
+            text = BARE_PATH.sub("<path>", text)
+            text = SLUG.sub("<path>", text)
+            if not is_name:
+                text = HOME_RELATIVE.sub("<path>", text)
+        return text
+
+    def clean_name(kind: str, name: str) -> str:
+        # Claude Code prefixes a skill found in a sub-folder of a project with that folder: apps/web:deploy
+        if not show_paths and kind in ("skill", "command", "subagent"):
+            name = NESTED.sub(lambda m: "dir-" + hashlib.sha256(m.group(0).encode()).hexdigest()[:6] + ":", name)
+        return clean(name, is_name=True)
 
     for report in data["agents"].values():
         report["warnings"] = [clean(w) for w in report["warnings"]]
+        for entry in report.get("unmatched_usage", []):
+            entry["name"] = clean(clean_name(entry["kind"], entry["name"]))
         for item in report["items"]:
-            item["name"] = clean(item["name"])
-            item["path"] = clean(item["path"]).replace("\\", "/") if show_paths and item["path"] else None
+            item["name"] = clean_name(item["kind"], item["name"])
+            item["source"] = clean(item.get("source", ""))
+            item["aliases"] = [clean(a) for a in item.get("aliases", []) if not UUID.search(a)]
+            path = item.get("path")
+            item["path"] = clean(path).replace("\\", "/") if show_paths and path else None
+    folders = data.get("projects", {})
+    data["projects"] = {k: clean(v, is_name=True).replace("\\", "/") for k, v in folders.items()} if show_paths else {}
     return data
 
 
@@ -74,7 +130,8 @@ def main(argv: list[str] | None = None, now: datetime | None = None, home: Path 
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    formats = [f.strip() for f in args.format.split(",") if f.strip()]
+    chosen = "md,json" if args.format is None else args.format
+    formats = [f.strip() for f in chosen.split(",") if f.strip()]
     if not formats or set(formats) - {"md", "json"}:
         parser.error("--format takes md, json or md,json")
     folder = args.snapshot_dir or snapshot.default_dir()
@@ -97,14 +154,17 @@ def main(argv: list[str] | None = None, now: datetime | None = None, home: Path 
         elif wanted or name in roots:
             print(f"warning: {name}: no data directory found, skipped", file=sys.stderr)
 
-    data = core.scan(adapters, days=args.days, rare=args.rare, now=now).to_dict()
-    data = redact(data, home, args.show_paths)
+    labels = ProjectLabels(snapshot.load_labels(folder))
+    result = core.scan(adapters, days=args.days, rare=args.rare, now=now, labels=labels)
+    result.projects = dict(sorted(labels.folders.items()))
+    data = redact(result.to_dict(), home, args.show_paths)
 
     previous = snapshot.latest_before(folder, data["generated_at"][:10])
     changes = core.diff(previous, data) if previous else None
     if not args.no_snapshot:
         try:
             snapshot.write(data, folder)
+            snapshot.save_labels(folder, labels.known)
         except OSError as error:
             print(f"warning: snapshot not written: {error}", file=sys.stderr)
 
@@ -121,6 +181,8 @@ def main(argv: list[str] | None = None, now: datetime | None = None, home: Path 
         except OSError as error:
             parser.error(f"cannot write to --out: {error}")
     else:
+        if args.format is not None and len(set(formats)) > 1:
+            print("warning: only Markdown is printed; use --out to get both formats", file=sys.stderr)
         print(markdown if "md" in formats else document)
     return 0
 
