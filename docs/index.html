@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>cobwebs-doctor</title>
+  <meta name="description" content="A read-only, zero-token CLI that finds unused extensions and always-loaded context overhead across AI coding agents.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">MIT licensed &middot; Python 3.10+ &middot; stdlib only</p>
+      <h1>cobwebs-doctor</h1>
+      <p class="lead">Find the parts of your AI coding agent setup that are installed but never or rarely used, and track how much always-loaded context they cost over time.</p>
+      <pre class="install"><code>pip install .
+cobwebs-doctor --days 30 --out ./reports</code></pre>
+    </header>
+
+    <section>
+      <h2>What it does</h2>
+      <p>Scans local agent configurations and session transcripts read-only, cross-references what is installed against what is actually invoked, and writes a Markdown report, a JSON snapshot, or both. Snapshots survive agent transcript cleanup, so you can diff changes across runs with <code>cobwebs-doctor diff</code>.</p>
+      <p>No network calls. No LLM calls. No tokens burned. No telemetry.</p>
+    </section>
+
+    <section>
+      <h2>Supported agents</h2>
+      <table>
+        <thead>
+          <tr><th>Agent</th><th>Status</th><th>Override</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>claude_code</code></td><td>Stable</td><td><code>CLAUDE_CONFIG_DIR</code></td></tr>
+          <tr><td><code>opencode</code></td><td>Stable</td><td><code>OPENCODE_DATA_DIR</code></td></tr>
+          <tr><td><code>antigravity</code></td><td>Stable</td><td><code>ANTIGRAVITY_DATA_DIR</code></td></tr>
+          <tr><td><code>codex</code></td><td>Experimental</td><td><code>CODEX_HOME</code></td></tr>
+          <tr><td><code>gemini_cli</code></td><td>Experimental</td><td><code>GEMINI_DATA_DIR</code> / <code>GEMINI_CLI_HOME</code></td></tr>
+        </tbody>
+      </table>
+      <p class="note">Experimental adapters are built from documented upstream formats and tested on synthetic fixtures only. Codex <code>.jsonl.zst</code> transcripts require Python 3.14+.</p>
+    </section>
+
+    <section>
+      <h2>Verdicts</h2>
+      <ul>
+        <li><strong>used</strong>: at least <code>--rare</code> uses in the window (default 3).</li>
+        <li><strong>rare</strong>: 1 to <code>--rare - 1</code> uses.</li>
+        <li><strong>unused</strong>: 0 uses and older than <code>--grace-days</code> (default 14).</li>
+        <li><strong>new</strong>: 0 uses, first seen within the grace period; excluded from Cobwebs.</li>
+        <li><strong>unknown</strong>: the agent leaves no usage signal for that kind (never called unused).</li>
+      </ul>
+      <p>Built-in items shipped with an agent appear in a separate table and are excluded from Cobwebs while still counted in Overhead.</p>
+    </section>
+
+    <section>
+      <h2>Privacy</h2>
+      <p>Agent directories are never modified. SQLite databases are opened read-only (<code>mode=ro</code>, <code>PRAGMA query_only = ON</code>) and credential tables are never queried. Secret files (<code>.env*</code>, <code>.secrets*</code>, <code>auth.json</code>, <code>*credentials*</code>, OAuth token files) are skipped by path and symlink target. Default reports hide file paths, project folder names (replaced with anonymous <code>project-N</code> labels), encoded slugs, UUIDs and home directories. Pass <code>--show-paths</code> only when you want local paths (with home shown as <code>~</code>).</p>
+    </section>
+
+    <section>
+      <h2>Positioning</h2>
+      <p><code>ccusage</code> tracks token spend and cost estimates; <code>agnix</code> lints config syntax across agents; <code>claude-skill-audit</code> audits context and skills inside Claude Code. <code>cobwebs-doctor</code> is a standalone, cross-agent, deterministic CLI focused on runtime cobwebs and always-loaded context overhead over time.</p>
+    </section>
+
+    <footer>
+      <p>cobwebs-doctor contributors &middot; MIT License</p>
+    </footer>
+  </main>
+</body>
+</html>
