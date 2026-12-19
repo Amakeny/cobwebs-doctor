@@ -33,11 +33,17 @@ def render(snapshot: dict, changes: dict | None = None) -> str:
     days = snapshot["window_days"]
     agents = snapshot["agents"]
     rare = snapshot["rare_threshold"]
+    grace = snapshot.get("grace_days", 0)
     tiers = f"\"rare\" means 1 to {rare - 1} uses." if rare > 1 else "No \"rare\" tier: one use counts as used."
+    grace_note = (
+        f" Grace period: {grace} days (\"new\" items are excluded from Cobwebs)."
+        if grace > 0
+        else " Grace period disabled."
+    )
     lines = [
         "# cobwebs-doctor report",
         "",
-        f"Generated {snapshot['generated_at']}. Window: last {days} days. {tiers}",
+        f"Generated {snapshot['generated_at']}. Window: last {days} days. {tiers}{grace_note}",
         "",
         "## Summary",
         "",
@@ -59,7 +65,9 @@ def render(snapshot: dict, changes: dict | None = None) -> str:
                 counts.get("used", 0),
                 counts.get("rare", 0),
                 counts.get("unused", 0),
+                counts.get("new", 0),
                 counts.get("unknown", 0),
+                counts.get("builtin", 0),
                 counts.get("disabled", 0),
                 number(load.get("startup_tokens", {}).get("median")),
                 number(load.get("always_loaded", {}).get("shared_tokens")),
@@ -75,7 +83,9 @@ def render(snapshot: dict, changes: dict | None = None) -> str:
             "Used",
             "Rare",
             "Unused",
+            "New",
             "Unknown",
+            "Built-in",
             "Disabled",
             "Startup tokens (measured median)",
             "Shared always-loaded (estimated)",
@@ -88,6 +98,8 @@ def render(snapshot: dict, changes: dict | None = None) -> str:
         lines += table(["Label", "Folder"], [[k, v] for k, v in snapshot["projects"].items()])
         lines += [""]
     lines += cobwebs(agents)
+    lines += new_items(agents)
+    lines += builtins(agents)
     lines += overhead(agents)
     lines += render_changes(changes)
 
@@ -103,7 +115,7 @@ def cobwebs(agents: dict) -> list[str]:
         (name, item)
         for name, report in agents.items()
         for item in report.get("items", [])
-        if item["enabled"] and item["verdict"] in ("unused", "rare")
+        if item["enabled"] and item.get("scope") != "builtin" and item["verdict"] in ("unused", "rare")
     ]
     found.sort(key=lambda x: (-x[1]["est_tokens"], x[0], x[1]["kind"], x[1]["name"].lower()))
     lines = ["## Cobwebs", ""]
@@ -118,6 +130,62 @@ def cobwebs(agents: dict) -> list[str]:
             row.append(item.get("path") or "")
         rows.append(row)
     return lines + table(header + (["Path"] if with_paths else []), rows) + [""]
+
+
+def new_items(agents: dict) -> list[str]:
+    found = [
+        (name, item)
+        for name, report in agents.items()
+        for item in report.get("items", [])
+        if item["enabled"] and item.get("scope") != "builtin" and item["verdict"] == "new"
+    ]
+    if not found:
+        return []
+    found.sort(key=lambda x: (-x[1]["est_tokens"], x[0], x[1]["kind"], x[1]["name"].lower()))
+    with_paths = any(item.get("path") for _, item in found)
+    header = ["Agent", "Kind", "Name", "Scope", "Always-loaded tokens (estimated)"]
+    rows = []
+    for name, item in found:
+        row = [name, item["kind"], item["name"], item["scope"], item["est_tokens"]]
+        if with_paths:
+            row.append(item.get("path") or "")
+        rows.append(row)
+    return [
+        "## New (grace period)",
+        "",
+        "Unused items first seen within the grace period are listed here instead of in Cobwebs.",
+        "",
+        *table(header + (["Path"] if with_paths else []), rows),
+        "",
+    ]
+
+
+def builtins(agents: dict) -> list[str]:
+    found = [
+        (name, item)
+        for name, report in agents.items()
+        for item in report.get("items", [])
+        if item["enabled"] and item.get("scope") == "builtin"
+    ]
+    if not found:
+        return []
+    found.sort(key=lambda x: (-x[1]["est_tokens"], x[0], x[1]["kind"], x[1]["name"].lower()))
+    with_paths = any(item.get("path") for _, item in found)
+    header = ["Agent", "Kind", "Name", "Verdict", "Uses", "Always-loaded tokens (estimated)"]
+    rows = []
+    for name, item in found:
+        row = [name, item["kind"], item["name"], item["verdict"], item["uses"], item["est_tokens"]]
+        if with_paths:
+            row.append(item.get("path") or "")
+        rows.append(row)
+    return [
+        "## Built-in",
+        "",
+        "Shipped with the tool rather than installed by the user; excluded from Cobwebs but still counted in Overhead.",
+        "",
+        *table(header + (["Path"] if with_paths else []), rows),
+        "",
+    ]
 
 
 def overhead(agents: dict) -> list[str]:

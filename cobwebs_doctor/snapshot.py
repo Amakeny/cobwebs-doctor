@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Mapping
 
@@ -63,6 +64,33 @@ def load_labels(folder: Path) -> dict:
 def save_labels(folder: Path, labels: dict) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "projects.json").write_text(json.dumps(labels, indent=1), encoding="utf-8")
+
+
+def first_seen(folder: Path) -> dict[tuple[str, str, str, str], datetime]:
+    """Earliest snapshot timestamp per ``(agent, kind, base_name, project)``."""
+    earliest: dict[tuple[str, str, str, str], datetime] = {}
+    for path in history(folder):
+        data = load(path)
+        if not data:
+            continue
+        raw_time = data.get("generated_at")
+        if not isinstance(raw_time, str):
+            continue
+        try:
+            when = datetime.fromisoformat(raw_time.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        for agent, report in data.get("agents", {}).items():
+            for item in report.get("items", []):
+                project = str(item.get("project") or "")
+                raw_name = str(item.get("name") or "")
+                base_name = raw_name.removeprefix(f"{project}:") if project else raw_name
+                key = (agent, str(item.get("kind") or ""), base_name, project)
+                if key not in earliest or when < earliest[key]:
+                    earliest[key] = when
+    return earliest
 
 
 def latest_before(folder: Path, date: str) -> dict | None:

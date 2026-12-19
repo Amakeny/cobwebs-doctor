@@ -18,7 +18,7 @@ KINDS = (
     "memory_file",
 )
 
-VERDICTS = ("used", "rare", "unused", "unknown")
+VERDICTS = ("used", "rare", "unused", "new", "unknown")
 
 
 @dataclass
@@ -83,6 +83,7 @@ class Snapshot:
     generated_at: str
     window_days: int
     rare_threshold: int
+    grace_days: int = 14
     agents: dict[str, AgentReport] = field(default_factory=dict)
     projects: dict[str, str] = field(default_factory=dict)  # label to folder, only with --show-paths
     schema_version: int = SCHEMA_VERSION

@@ -30,6 +30,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="md, json or md,json (default: both). Without --out only one is printed: Markdown, unless json alone",
     )
     parser.add_argument("--rare", type=positive, default=3, help="uses needed to count as used (default: 3)")
+    parser.add_argument(
+        "--grace-days",
+        type=non_negative,
+        default=14,
+        help="days before an unused item counts as a cobweb (default: 14, 0 disables)",
+    )
     parser.add_argument("--root", action="append", default=[], metavar="AGENT=PATH", help="override a data root")
     history = parser.add_mutually_exclusive_group()
     history.add_argument("--snapshot-dir", type=Path, help="where the snapshot history lives")
@@ -45,6 +51,13 @@ def positive(text: str) -> int:
     value = int(text)
     if value < 1:
         raise argparse.ArgumentTypeError("must be 1 or more")
+    return value
+
+
+def non_negative(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
     return value
 
 
@@ -182,7 +195,16 @@ def main(argv: list[str] | None = None, now: datetime | None = None, home: Path 
             print(f"warning: {name}: no data directory found, skipped", file=sys.stderr)
 
     labels = ProjectLabels(snapshot.load_labels(folder))
-    result = core.scan(adapters, days=args.days, rare=args.rare, now=now, labels=labels)
+    first_seen = snapshot.first_seen(folder) if args.grace_days > 0 else {}
+    result = core.scan(
+        adapters,
+        days=args.days,
+        rare=args.rare,
+        now=now,
+        labels=labels,
+        grace_days=args.grace_days,
+        first_seen=first_seen,
+    )
     result.projects = dict(sorted(labels.folders.items()))
     data = redact(result.to_dict(), home, args.show_paths)
 

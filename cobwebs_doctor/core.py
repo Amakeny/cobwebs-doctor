@@ -42,13 +42,28 @@ def scan(
     rare: int = 3,
     now: datetime | None = None,
     labels: ProjectLabels | None = None,
+    grace_days: int = 14,
+    first_seen: dict[tuple[str, str, str, str], datetime] | None = None,
 ) -> Snapshot:
     labels = labels or ProjectLabels()
     now = now or datetime.now(timezone.utc)
-    snapshot = Snapshot(generated_at=now.isoformat(timespec="seconds"), window_days=days, rare_threshold=rare)
+    snapshot = Snapshot(
+        generated_at=now.isoformat(timespec="seconds"),
+        window_days=days,
+        rare_threshold=rare,
+        grace_days=grace_days,
+    )
     for adapter in adapters:
         try:
-            report = evaluate(adapter, now - timedelta(days=days), rare, labels)
+            report = evaluate(
+                adapter,
+                now - timedelta(days=days),
+                rare,
+                labels,
+                grace_days=grace_days,
+                now=now,
+                first_seen=first_seen,
+            )
         except Exception as error:  # one broken agent must not take the report down
             adapter.warn(f"{adapter.name}: scan failed ({type(error).__name__}: {error})")
             report = AgentReport(agent=adapter.name, experimental=adapter.experimental, warnings=adapter.warnings)
@@ -56,17 +71,37 @@ def scan(
     return snapshot
 
 
-def evaluate(adapter: Adapter, since: datetime, rare: int, labels: ProjectLabels | None = None) -> AgentReport:
+def evaluate(
+    adapter: Adapter,
+    since: datetime,
+    rare: int,
+    labels: ProjectLabels | None = None,
+    grace_days: int = 14,
+    now: datetime | None = None,
+    first_seen: dict[tuple[str, str, str, str], datetime] | None = None,
+) -> AgentReport:
     labels = labels or ProjectLabels()
     events = adapter.usage(since)
     stats = adapter.sessions(since)
     items = unique_items(adapter.inventory())
     unmatched = assign_usage(items, events, adapter.warn)
-    assign_verdicts(items, adapter.usage_kinds, rare)
     apply_labels(items, labels.assign((i.project for i in items if i.project), adapter.home))
+    assign_verdicts(
+        items,
+        adapter.usage_kinds,
+        rare,
+        grace_days=grace_days,
+        now=now,
+        agent=adapter.name,
+        first_seen=first_seen,
+    )
     items.sort(key=lambda i: (i.kind, i.name.lower()))
 
-    counts = {verdict: sum(1 for i in items if i.verdict == verdict and i.enabled) for verdict in VERDICTS}
+    counts = {
+        verdict: sum(1 for i in items if i.verdict == verdict and i.enabled and i.scope != "builtin")
+        for verdict in VERDICTS
+    }
+    counts["builtin"] = sum(1 for i in items if i.scope == "builtin" and i.enabled)
     counts["disabled"] = sum(1 for i in items if not i.enabled)
     counts["total"] = len(items)
 
@@ -211,8 +246,47 @@ def assign_usage(items: list[Item], events: list[UsageEvent], warn: Callable[[st
     ]
 
 
-def assign_verdicts(items: list[Item], usage_kinds: frozenset[str], rare: int) -> None:
+def _item_first_seen(
+    agent: str,
+    item: Item,
+    first_seen: dict[tuple[str, str, str, str], datetime] | None,
+    now: datetime,
+) -> datetime | None:
+    """Earliest known time: min(snapshot history, file mtime <= now).
+
+    Taking the minimum means editing an already-tracked old file does not reset
+    its grace period, while a brand-new file gets a grace period immediately on
+    the first run. Items with neither a snapshot record nor a file path return
+    ``None`` and stay ``unused`` rather than being mislabelled ``new``.
+    """
+    candidates: list[datetime] = []
+    if first_seen:
+        base_name = item.name.removeprefix(f"{item.project}:") if item.project else item.name
+        recorded = first_seen.get((agent, item.kind, base_name, item.project))
+        if recorded is not None and recorded <= now:
+            candidates.append(recorded)
+    if item.path:
+        try:
+            mtime = datetime.fromtimestamp(os.stat(item.path).st_mtime, timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            mtime = None
+        if mtime is not None and mtime <= now:
+            candidates.append(mtime)
+    return min(candidates) if candidates else None
+
+
+def assign_verdicts(
+    items: list[Item],
+    usage_kinds: frozenset[str],
+    rare: int,
+    *,
+    grace_days: int = 0,
+    now: datetime | None = None,
+    agent: str = "",
+    first_seen: dict[tuple[str, str, str, str], datetime] | None = None,
+) -> None:
     trackable_plugins = {i.source for i in items if i.kind in COMPONENT_KINDS and i.source and i.enabled}
+    cutoff = (now - timedelta(days=grace_days)) if (grace_days > 0 and now is not None) else None
     for item in items:
         blind = item.kind not in usage_kinds
         if item.kind == "plugin" and item.enabled and item.source not in trackable_plugins:
@@ -220,7 +294,11 @@ def assign_verdicts(items: list[Item], usage_kinds: frozenset[str], rare: int) -
         if blind:
             item.verdict = "unknown"
         elif item.uses == 0:
-            item.verdict = "unused"
+            seen = _item_first_seen(agent, item, first_seen, now) if (cutoff is not None and now is not None) else None
+            if cutoff is not None and seen is not None and seen > cutoff and item.scope != "builtin":
+                item.verdict = "new"
+            else:
+                item.verdict = "unused"
         elif item.uses < rare:
             item.verdict = "rare"
         else:
