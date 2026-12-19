@@ -49,10 +49,13 @@ ORIGINALS_SQL = (
     "SELECT session_id, seq, time_created FROM session_message WHERE session_id IN "
     f"(SELECT fork_session_id FROM session_v2 WHERE fork_session_id IS NOT NULL) AND {SINCE_SQL}"
 )
+#: a JSON number only: json_extract would hand ``true`` back as 1
+NUMBER = "CASE WHEN json_valid(data) THEN CASE WHEN json_type(data, '{0}') IN ('integer', 'real') " \
+    "THEN json_extract(data, '{0}') END END"
 MESSAGE_SQL = (
     "SELECT id, session_id, type, seq, time_created, "
-    f"{VALUE.format('$.tokens.input')}, {VALUE.format('$.tokens.cache.read')}, "
-    f"{VALUE.format('$.tokens.cache.write')}, "
+    f"{NUMBER.format('$.tokens.input')}, {NUMBER.format('$.tokens.cache.read')}, "
+    f"{NUMBER.format('$.tokens.cache.write')}, "
     f"CASE WHEN type = 'compaction' THEN {VALUE.format('$.status')} END "
     f"FROM session_message WHERE {SINCE_SQL} ORDER BY time_created, session_id, seq"
 )
@@ -74,24 +77,40 @@ CODE_TOKEN = re.compile(
     r"""\btools\s*\??\.\s*([A-Za-z_$][\w$-]*)
       | \btools\s*\[\s*(["'`])([\w.-]+)\2\s*\]
       | //[^\n]* | /\*.*?\*/
-      | "(?:\\.|[^"\\\n])*" | '(?:\\.|[^'\\\n])*' | `(?:\\.|[^`\\])*`
+      | "(?:\\.|[^"\\\n])*" | '(?:\\.|[^'\\\n])*' | (`(?:\\.|[^`\\])*`)
     """,
     re.X | re.S,
 )
 
 
+def _interpolations(template: str):
+    """The code inside each ``${...}`` of a template literal."""
+    for opening in re.finditer(r"\$\{", template):
+        depth, end = 1, opening.end()
+        while end < len(template) and depth:
+            depth += {"{": 1, "}": -1}.get(template[end], 0)
+            end += 1
+        yield template[opening.end() : end - 1]
+
+
 def code_names(code: str) -> tuple[str, ...]:
     """The names that Code Mode source takes from ``tools``."""
-    found = {m.group(1) or m.group(3) for m in CODE_TOKEN.finditer(code)}
-    return tuple(sorted(name for name in found if name))
+    found: set[str] = set()
+    for match in CODE_TOKEN.finditer(code):
+        if match.group(4):
+            for inner in _interpolations(match.group(4)):
+                found.update(code_names(inner))
+        elif match.group(1) or match.group(3):
+            found.add(match.group(1) or match.group(3))
+    return tuple(sorted(found))
 
 
 def plugin_name(entry: str) -> str:
     """A config entry may be a path or a URL; keep only what names the plugin."""
-    if re.match(r"(\.|/|~|file:|[A-Za-z]:|\\)", entry):
+    if re.match(r"(\.|/|~|file:|[A-Za-z]:|\\)|[\w+.-]+://", entry):
         last = re.split(r"[/\\]+", entry.rstrip("/\\"))[-1]
-        return re.sub(r"\.(js|ts|mjs)$", "", last) or "local plugin"
-    return re.sub(r"//[^/@]*@", "//", entry)
+        return re.sub(r"\.(js|ts|mjs|git)$", "", last) or "local plugin"
+    return entry
 
 
 @dataclass
@@ -236,9 +255,10 @@ class OpenCodeAdapter(Adapter):
 
     def usage(self, since: datetime) -> list[UsageEvent]:
         scan = self._scan(since)
-        servers = sorted(
-            {normalize_mcp(i.name) for i in self._inventory_mcp(scan.projects)}, key=len, reverse=True
-        )
+        configured = {i.name for i in self._inventory_mcp(scan.projects)}
+        servers = sorted({normalize_mcp(name) for name in configured}, key=len, reverse=True)
+        # Code Mode can spell a server either way: tools["my.server"] or tools.my_server
+        spellings = {s: s for s in servers} | {name: normalize_mcp(name) for name in configured}
         events: list[UsageEvent] = []
         code_mode = prefix_matched = False
         for call in scan.calls:
@@ -249,7 +269,8 @@ class OpenCodeAdapter(Adapter):
                 found.append(("subagent", call.target))
             elif call.tool == "execute":
                 code_mode = True
-                found += [("mcp_server", server) for server in servers if server in call.code_names]
+                named = {spellings[n] for n in call.code_names if n in spellings}
+                found += [("mcp_server", server) for server in sorted(named)]
             elif call.tool not in BUILTIN_TOOLS:
                 # An MCP tool is called "<server>_<tool>".
                 server = next((s for s in servers if call.tool.startswith(s + "_")), None)

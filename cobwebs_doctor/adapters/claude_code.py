@@ -129,7 +129,8 @@ class ClaudeCodeAdapter(Adapter):
                 if not mtime_since(path, since):
                     continue
                 parts = path.relative_to(base).parts
-                is_main, is_sub = len(parts) == 2, "subagents" in parts
+                is_main = len(parts) == 2
+                is_sub = "subagents" in parts and "tool-results" not in parts and path.name.startswith("agent-")
                 if is_main or is_sub:  # other .jsonl files (tool results and the like) are not transcripts
                     self._scan_file(path, is_main, is_sub, since, scan)
         self._scan_since, self._scan_result = since, scan

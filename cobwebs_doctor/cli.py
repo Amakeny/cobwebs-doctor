@@ -56,12 +56,18 @@ BARE_PATH = re.compile(
 )
 #: paths under home name project folders too; item names keep "~/CLAUDE.md", other text does not
 HOME_RELATIVE = re.compile(r"""~[\\/]+[^'"<>|\n]*""")
-#: Claude Code's encoded project folder names, such as C--work-app
-SLUG = re.compile(r"(?<![A-Za-z0-9])[A-Za-z]--[A-Za-z0-9][A-Za-z0-9._-]*")
+#: Claude Code's encoded project folder names, such as C--work-app or -home-me-app
+SLUG = re.compile(
+    r"(?<![A-Za-z0-9])[A-Za-z]--[A-Za-z0-9][A-Za-z0-9._-]*"
+    r"|(?<![\w.~-])-(?:home|Users|root|srv|opt|var|mnt|tmp|private|media|workspaces?)-[\w.-]+"
+)
+RELATIVE = re.compile(r"""(?<![\w.])\.\.?[\\/][^'"<>|\n]*""")
 
 
 #: a folder prefix on a skill name, up to the colon
 NESTED = re.compile(r"^[^:]*[\\/][^:]*:")
+#: any folder prefix, for names that are not installed files
+FOLDER = re.compile(r"^.*[\\/](?=[^\\/]+$)")
 
 
 def home_pattern(home: Path) -> re.Pattern | None:
@@ -76,34 +82,55 @@ def home_pattern(home: Path) -> re.Pattern | None:
     return re.compile(f"(?:{joined})(?![A-Za-z0-9_])", re.I)
 
 
+def encoded_under_home(home: Path) -> re.Pattern | None:
+    """An encoded folder name below home. It must be masked whole, before home becomes ``~``."""
+    plain = str(home)
+    if len(plain) <= 1:
+        return None
+    return re.compile(re.escape(re.sub(r"[^A-Za-z0-9]", "-", plain)) + r"-[A-Za-z0-9._-]+", re.I)
+
+
+def _folder_hash(match: re.Match) -> str:
+    return "dir-" + hashlib.sha256(match.group(0).rstrip(":/\\").encode()).hexdigest()[:6]
+
+
 def redact(data: dict, home: Path, show_paths: bool) -> dict:
     """Make the snapshot safe to share: home as ~, and no paths or account ids unless asked for."""
     pattern = home_pattern(home)
+    below = encoded_under_home(home)
 
     def clean(text: str, is_name: bool = False) -> str:
+        if not show_paths:  # whole paths and folder names first: replacing home would cut them in two
+            text = QUOTED_PATH.sub("<path>", text)
+            text = BARE_PATH.sub("<path>", text)
+            if below:
+                text = below.sub("<path>", text)
+            text = SLUG.sub("<path>", text)
         if pattern:
             text = pattern.sub("~", text)
         text = UUID.sub(lambda m: "connector-" + hashlib.sha256(m.group(0).lower().encode()).hexdigest()[:6], text)
-        if not show_paths:
-            text = QUOTED_PATH.sub("<path>", text)
-            text = BARE_PATH.sub("<path>", text)
-            text = SLUG.sub("<path>", text)
-            if not is_name:
-                text = HOME_RELATIVE.sub("<path>", text)
+        if not show_paths and not is_name:
+            text = HOME_RELATIVE.sub("<path>", text)
+            text = RELATIVE.sub("<path>", text)
         return text
 
-    def clean_name(kind: str, name: str) -> str:
+    def clean_name(kind: str, name: str, installed: bool) -> str:
+        if not installed:  # a path is masked whole, before its last part could pass for a name
+            name = clean(name)
         # Claude Code prefixes a skill found in a sub-folder of a project with that folder: apps/web:deploy
         if not show_paths and kind in ("skill", "command", "subagent"):
-            name = NESTED.sub(lambda m: "dir-" + hashlib.sha256(m.group(0).encode()).hexdigest()[:6] + ":", name)
+            name = NESTED.sub(lambda m: _folder_hash(m) + ":", name)
+            if not installed:
+                name = FOLDER.sub(lambda m: _folder_hash(m) + "/", name)
         return clean(name, is_name=True)
 
     for report in data["agents"].values():
         report["warnings"] = [clean(w) for w in report["warnings"]]
         for entry in report.get("unmatched_usage", []):
-            entry["name"] = clean(clean_name(entry["kind"], entry["name"]))
+            entry["name"] = clean_name(entry["kind"], entry["name"], installed=False)
         for item in report["items"]:
-            item["name"] = clean_name(item["kind"], item["name"])
+            on_disk = item.get("scope") not in ("builtin", "session")
+            item["name"] = clean_name(item["kind"], item["name"], installed=on_disk)
             item["source"] = clean(item.get("source", ""))
             item["aliases"] = [clean(a) for a in item.get("aliases", []) if not UUID.search(a)]
             path = item.get("path")

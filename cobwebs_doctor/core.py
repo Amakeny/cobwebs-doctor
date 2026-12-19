@@ -30,8 +30,10 @@ TARGETS = {
 }
 COMPONENT_KINDS = ("skill", "command", "subagent", "mcp_server")
 #: kinds that exist separately in each project that defines them
-PER_PROJECT = ("skill", "command", "subagent", "rules_file", "memory_file")
+PER_PROJECT = ("skill", "command", "subagent", "hook", "rules_file", "memory_file")
 FILE_KINDS = ("rules_file", "memory_file")
+#: kinds where a project's item does not hide behind a user one of the same name (both hooks run)
+NEVER_HIDDEN = (*FILE_KINDS, "hook")
 
 
 def scan(
@@ -97,7 +99,7 @@ def unique_items(items: list[Item]) -> list[Item]:
     result: list[Item] = []
     seen: dict[tuple[str, str, str], Item] = {}
     for item in items:
-        if item.project and item.kind not in FILE_KINDS and (item.kind, item.name) in shared:
+        if item.project and item.kind not in NEVER_HIDDEN and (item.kind, item.name) in shared:
             continue
         project = item.project if item.kind in PER_PROJECT else ""
         key = (item.kind, item.name, project)
@@ -140,11 +142,12 @@ def _in_project(items: list[Item], folder: str) -> list[Item]:
     if not folder:
         return []
     where = _folder_key(folder)
-    inside = [
-        (len(_folder_key(i.project)), i)
-        for i in items
-        if i.project and (where == _folder_key(i.project) or where.startswith(_folder_key(i.project) + os.sep))
-    ]
+    inside = []
+    for item in items:
+        if item.project:
+            key = _folder_key(item.project)
+            if where == key or where.startswith(key.rstrip("/\\") + os.sep):  # a drive root ends in a separator
+                inside.append((len(key), item))
     longest = max((length for length, _ in inside), default=0)
     return [i for length, i in inside if length == longest]
 
@@ -252,6 +255,19 @@ def overhead(items: list[Item], startup: list[int]) -> dict:
     }
 
 
+def _by_identity(report: dict) -> dict[tuple[str, str, str], dict]:
+    """Items keyed so that gaining a ``project-N:`` prefix is not a change.
+
+    A project's item is prefixed only while another project has one of the same name.
+    """
+    found = {}
+    for item in report.get("items", []):
+        project = item.get("project", "")
+        name = item["name"].removeprefix(f"{project}:") if project else item["name"]
+        found[(item["kind"], name, project)] = item
+    return found
+
+
 def diff(previous: dict, current: dict) -> dict:
     """What changed between two snapshot dictionaries, for the agents both contain."""
     result = {
@@ -268,8 +284,7 @@ def diff(previous: dict, current: dict) -> dict:
             result["agents"][name] = {"new_agent": True}
             continue
         before = before_agents[name]
-        old = {(i["kind"], i["name"]): i for i in before.get("items", [])}
-        new = {(i["kind"], i["name"]): i for i in report.get("items", [])}
+        old, new = _by_identity(before), _by_identity(report)
 
         def measured(r: dict):
             return r.get("overhead", {}).get("startup_tokens", {}).get("median")
@@ -278,12 +293,12 @@ def diff(previous: dict, current: dict) -> dict:
             return r.get("overhead", {}).get("always_loaded", {}).get("shared_tokens")
 
         result["agents"][name] = {
-            "added": [{"kind": k, "name": n} for k, n in sorted(new.keys() - old.keys())],
-            "removed": [{"kind": k, "name": n} for k, n in sorted(old.keys() - new.keys())],
+            "added": [{"kind": new[k]["kind"], "name": new[k]["name"]} for k in sorted(new.keys() - old.keys())],
+            "removed": [{"kind": old[k]["kind"], "name": old[k]["name"]} for k in sorted(old.keys() - new.keys())],
             "verdict_changes": [
-                {"kind": k, "name": n, "from": old[(k, n)]["verdict"], "to": new[(k, n)]["verdict"]}
-                for k, n in sorted(new.keys() & old.keys())
-                if old[(k, n)]["verdict"] != new[(k, n)]["verdict"]
+                {"kind": new[k]["kind"], "name": new[k]["name"], "from": old[k]["verdict"], "to": new[k]["verdict"]}
+                for k in sorted(new.keys() & old.keys())
+                if old[k]["verdict"] != new[k]["verdict"]
             ],
             "startup_tokens": [measured(before), measured(report)],
             "shared_estimated_tokens": [estimated(before), estimated(report)],

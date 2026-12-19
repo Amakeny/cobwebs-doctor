@@ -4,6 +4,8 @@ import contextlib
 import io
 import json
 import os
+import re
+from pathlib import Path
 from unittest import mock
 
 from cobwebs_doctor import cli, core, report_md
@@ -11,7 +13,7 @@ from cobwebs_doctor.adapters import opencode
 from cobwebs_doctor.adapters.antigravity import AntigravityAdapter
 from cobwebs_doctor.adapters.base import is_secret_path
 from cobwebs_doctor.adapters.claude_code import ClaudeCodeAdapter, _startup_tokens
-from cobwebs_doctor.model import Item, UsageEvent
+from cobwebs_doctor.model import Item, SessionStat, UsageEvent
 
 from tests.support import NOW, SINCE, TempDirTest
 from tests.test_opencode import build_database
@@ -116,6 +118,38 @@ class ReportPrivacyTest(TempDirTest):
         self.assertNotIn("1 to 0", text)
 
 
+    def redacted(self, home, names: list) -> str:
+        data = {"agents": {"x": {
+            "warnings": list(names),
+            "unmatched_usage": [{"kind": "skill", "name": n, "uses": 1} for n in names],
+            "items": [{"kind": "skill", "name": n, "scope": "builtin", "source": n} for n in names],
+        }}}
+        return json.dumps(cli.redact(data, home, show_paths=False))
+
+    def test_encoded_folder_under_home(self):
+        home = self.tmp / "person"
+        slug = re.sub(r"[^A-Za-z0-9]", "-", str(home)) + "-walrusclient-app"
+        self.assertNotIn("walrus", self.redacted(home, [slug, slug.lower(), f"seen {slug} there"]).lower())
+        self.assertNotIn("walrus", self.redacted(home, ["-home-person-walrusclient-app", "-srv-walrus"]))
+
+    def test_relative_paths_and_slash_names(self):
+        data = {"agents": {"x": {
+            "warnings": ["error at ../walrus/file.json", r"see .\walrus\x"],
+            "unmatched_usage": [{"kind": "skill", "name": n, "uses": 1}
+                                for n in ("walrus/deploy", "../walrus/x", r"~\walrus")],
+            "items": [{"kind": "skill", "name": "walrus/lint", "scope": "session"}],
+        }}}
+        text = json.dumps(cli.redact(data, self.tmp / "person", show_paths=False))
+        self.assertNotIn("walrus", text)
+        self.assertIn("/deploy", text)
+        self.assertIn("/lint", text)
+
+    def test_plugin_urls_keep_only_the_name(self):
+        for entry in ("https://user:pw@example.invalid/walrusorg/tool.git", "git+ssh://example.invalid/walrusorg/tool"):
+            self.assertEqual(opencode.plugin_name(entry), "tool")
+        self.assertEqual(opencode.plugin_name("@scope/tool@1.0.0"), "@scope/tool@1.0.0")
+
+
 class SecretPathTest(TempDirTest):
     def test_every_component_counts(self):
         for name in (".secrets/notes.md", ".env.d/key.txt", "a/.Secrets-old/b/c.md"):
@@ -154,8 +188,13 @@ class AttributionTest(TempDirTest):
         project = root / "projects" / "p"
         write(project / "s.jsonl", assistant(("Skill", {"skill": "real"})))
         write(project / "s" / "tool-results" / "out.jsonl", assistant(("Skill", {"skill": "ghost"}), cwd="g"))
+        write(project / "s" / "subagents" / "tool-results" / "agent-x.jsonl",
+              assistant(("Skill", {"skill": "ghost-sub"}), cwd="h"))
+        write(project / "s" / "subagents" / "extra.jsonl", assistant(("Skill", {"skill": "ghost-extra"}), cwd="i"))
+        write(project / "s" / "subagents" / "workflows" / "wf" / "agent-a.jsonl",
+              assistant(("Skill", {"skill": "nested"}), cwd="j"))
         adapter = ClaudeCodeAdapter(roots=[root], home=self.tmp, env={})
-        self.assertEqual([e.name for e in adapter.usage(SINCE)], ["real"])
+        self.assertEqual(sorted(e.name for e in adapter.usage(SINCE)), ["nested", "real"])
 
     def test_same_skill_name_in_two_projects(self):
         root = self.tmp / "root"
@@ -176,6 +215,48 @@ class AttributionTest(TempDirTest):
 
     def test_booleans_are_not_token_counts(self):
         self.assertEqual(_startup_tokens({"input_tokens": True, "cache_read_input_tokens": 3}), 3)
+
+    def test_booleans_are_not_antigravity_tokens(self):
+        record = {"type": "PLANNER_RESPONSE", "created_at": WHEN, "input_tokens": True, "cache_read_tokens": 5}
+        write(self.tmp / "antigravity" / "brain" / "c" / ".system_generated" / "logs" / "transcript.jsonl",
+              json.dumps(record) + "\n")
+        adapter = AntigravityAdapter(roots=[self.tmp / "antigravity"], home=self.tmp, env={})
+        stats: list[SessionStat] = adapter.sessions(SINCE)
+        self.assertEqual([s.startup_tokens_measured for s in stats], [5])
+
+    def test_only_antigravity_roots_share_the_gemini_folder(self):
+        gemini = self.tmp / ".gemini"
+        roots = [gemini / "antigravity-cli", gemini / "my-export"]
+        adapter = AntigravityAdapter(roots=roots, home=self.tmp, env={})
+        self.assertEqual([home for _root, home in adapter._homes()], [gemini, None])
+
+    def test_project_at_a_drive_root(self):
+        top = Path(self.tmp.anchor)
+        items = [Item("skill", "s", "project", project=str(top)), Item("skill", "s", "project", project="")]
+        core.assign_usage(items, [UsageEvent("skill", "s", NOW, "x", str(top / "somewhere"))])
+        self.assertEqual([i.uses for i in items], [1, 0])
+
+    def test_same_hook_in_two_projects_and_for_the_user(self):
+        hooks = [Item("hook", "Stop[*] x.py", "user")]
+        hooks += [Item("hook", "Stop[*] x.py", "project", project=p) for p in ("/a", "/b", "/b")]
+        kept = core.unique_items(hooks)
+        self.assertEqual([i.project for i in kept], ["", "/a", "/b"])
+        core.apply_labels(kept, {"/a": "project-1", "/b": "project-2"})
+        self.assertEqual(
+            [i.name for i in kept], ["Stop[*] x.py", "project-1:Stop[*] x.py", "project-2:Stop[*] x.py"]
+        )
+
+    def test_a_new_prefix_is_not_a_change(self):
+        def snapshot(*items):
+            return {"agents": {"x": {"items": [
+                {"kind": "skill", "name": n, "project": p, "verdict": "unused"} for n, p in items]}}}
+
+        change = core.diff(
+            snapshot(("deploy", "project-1")),
+            snapshot(("project-1:deploy", "project-1"), ("project-2:deploy", "project-2")),
+        )["agents"]["x"]
+        self.assertEqual(change["added"], [{"kind": "skill", "name": "project-2:deploy"}])
+        self.assertEqual(change["removed"], [])
 
     def test_antigravity_server_spelling(self):
         for server in ("my-server", "my.server"):
@@ -200,14 +281,15 @@ class AttributionTest(TempDirTest):
 
 
 class OpenCodeEdgeTest(TempDirTest):
-    def adapter(self, rows: dict, env=None, servers=("web",)) -> opencode.OpenCodeAdapter:
-        config = self.tmp / "config"
+    def adapter(self, rows: dict, env=None, servers=("web",), folder: str = ".") -> opencode.OpenCodeAdapter:
+        base = self.tmp / folder
+        config = base / "config"
         write(config / "opencode.json", json.dumps({"mcp": {name: {} for name in servers}}))
-        data = self.tmp / "data"
+        data = base / "data"
         data.mkdir()
         build_database(data / "opencode.db", rows)
         env = {"OPENCODE_CONFIG_DIR": str(config), **(env or {})}
-        return opencode.OpenCodeAdapter(roots=[data], home=self.tmp / "home", env=env)
+        return opencode.OpenCodeAdapter(roots=[data], home=base / "home", env=env)
 
     @staticmethod
     def rows(unit: int, *parts) -> dict:
@@ -228,8 +310,7 @@ class OpenCodeEdgeTest(TempDirTest):
     def test_times_in_seconds_or_milliseconds(self):
         for unit in (1, 1000):
             with self.subTest(unit=unit):
-                self.tmp = self.tmp / str(unit)
-                adapter = self.adapter(self.rows(unit, ("web_query", {})))
+                adapter = self.adapter(self.rows(unit, ("web_query", {})), folder=str(unit))
                 self.assertEqual([e.name for e in adapter.usage(SINCE)], ["web"])
                 self.assertEqual(adapter.sessions(SINCE)[0].startup_tokens_measured, 7)
 
@@ -247,6 +328,27 @@ class OpenCodeEdgeTest(TempDirTest):
         adapter = self.adapter(self.rows(1000, ("execute", {"code": code})), servers=("web", "quoted"))
         self.assertEqual([e.name for e in adapter.usage(SINCE)], ["web"])
         self.assertNotIn("secret-sentence", repr(adapter._scan_result))
+
+    def test_code_mode_dotted_server_names(self):
+        code = 'await tools["my.server"].x(); const t = `got ${await tools.web.get({q: 1})} of ${tools.n}`'
+        adapter = self.adapter(self.rows(1000, ("execute", {"code": code})), servers=("my.server", "web"))
+        self.assertEqual(sorted(e.name for e in adapter.usage(SINCE)), ["my_server", "web"])
+        report = core.scan([adapter], days=30, rare=2, now=NOW).agents["opencode"]
+        self.assertEqual({i.name: i.uses for i in report.items}, {"my.server": 1, "web": 1})
+
+    def test_booleans_are_not_opencode_tokens(self):
+        rows = self.rows(1000)
+        rows["session_message"][1][5] = {"tokens": {"input": True, "cache": {"read": 4}}}
+        # SQLite hands JSON true back as 1, so the type has to be checked in SQL
+        self.assertEqual(self.adapter(rows).sessions(SINCE)[0].startup_tokens_measured, 4)
+
+    def test_a_broken_config_warns_once(self):
+        adapter = self.adapter(self.rows(1000))
+        write(self.tmp / "config" / "opencode.json", "{broken")
+        adapter.usage(SINCE)
+        adapter.inventory()
+        self.assertEqual([w for w in adapter.warnings if "malformed JSON" in w and "(x" in w], [])
+        self.assertTrue(any("malformed JSON" in w for w in adapter.warnings))
 
     def test_disable_flags_understand_zero(self):
         write(self.tmp / "home" / ".claude" / "skills" / "borrowed" / "SKILL.md", "---\n---\n")

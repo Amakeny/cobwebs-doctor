@@ -91,10 +91,13 @@ class AntigravityAdapter(Adapter):
     def _homes(self) -> list[tuple[Path, Path | None]]:
         """Each data root with the folder of shared settings next to it, if that may be read."""
         allowed = (self.home / ".gemini", self.home / ".t3" / "userdata" / "providers" / "antigravity")
-        return [
-            (root, root.parent if any(is_within(root.parent, folder) for folder in allowed) else None)
-            for root in self.roots
-        ]
+
+        def shared(root: Path) -> Path | None:
+            if not root.name.lower().startswith("antigravity"):
+                return None
+            return root.parent if any(is_within(root.parent, folder) for folder in allowed) else None
+
+        return [(root, shared(root)) for root in self.roots]
 
     def _servers(self) -> dict[str, list[tuple[str, int]]]:
         """Server name to (tool name, schema size), from the tool folders an agent run leaves behind."""
