@@ -44,6 +44,8 @@ def scan(
     labels: ProjectLabels | None = None,
     grace_days: int = 14,
     first_seen: dict[tuple[str, str, str, str], datetime] | None = None,
+    baselines: dict[str, datetime] | None = None,
+    history_name: Callable[[str, str, str], str] | None = None,
 ) -> Snapshot:
     labels = labels or ProjectLabels()
     now = now or datetime.now(timezone.utc)
@@ -63,6 +65,8 @@ def scan(
                 grace_days=grace_days,
                 now=now,
                 first_seen=first_seen,
+                baselines=baselines,
+                history_name=history_name,
             )
         except Exception as error:  # one broken agent must not take the report down
             adapter.warn(f"{adapter.name}: scan failed ({type(error).__name__}: {error})")
@@ -79,6 +83,8 @@ def evaluate(
     grace_days: int = 14,
     now: datetime | None = None,
     first_seen: dict[tuple[str, str, str, str], datetime] | None = None,
+    baselines: dict[str, datetime] | None = None,
+    history_name: Callable[[str, str, str], str] | None = None,
 ) -> AgentReport:
     labels = labels or ProjectLabels()
     events = adapter.usage(since)
@@ -94,6 +100,8 @@ def evaluate(
         now=now,
         agent=adapter.name,
         first_seen=first_seen,
+        baselines=baselines,
+        history_name=history_name,
     )
     items.sort(key=lambda i: (i.kind, i.name.lower()))
 
@@ -250,29 +258,60 @@ def _item_first_seen(
     agent: str,
     item: Item,
     first_seen: dict[tuple[str, str, str, str], datetime] | None,
+    baselines: dict[str, datetime] | None,
     now: datetime,
+    history_name: Callable[[str, str, str], str] | None = None,
 ) -> datetime | None:
-    """Earliest known time: min(snapshot history, file mtime <= now).
+    """Earliest known age for grace-period checks.
 
-    Taking the minimum means editing an already-tracked old file does not reset
-    its grace period, while a brand-new file gets a grace period immediately on
-    the first run. Items with neither a snapshot record nor a file path return
-    ``None`` and stay ``unused`` rather than being mislabelled ``new``.
+    - The earliest snapshot per agent is a baseline: path-less items present in
+      it existed before history began and return ``None`` (``unused``).
+    - Items absent from history while a baseline exists are newly added and
+      get ``now`` (so even path-less items get a grace period on first sight).
+    - For file-backed items, ``mtime`` (when ``<= now``) is combined with
+      snapshot history so editing an old tracked file does not reset its age,
+      while a newly created file gets a grace period on run 1.
+    - Future ``mtime`` values (clock skew) and preserved old ``mtime`` values
+      are not treated specially: future ``mtime`` is ignored.
     """
-    candidates: list[datetime] = []
+    baseline = baselines.get(agent) if baselines else None
+    if baseline is not None and baseline > now:
+        baseline = None
+    recorded = None
     if first_seen:
         base_name = item.name.removeprefix(f"{item.project}:") if item.project else item.name
         recorded = first_seen.get((agent, item.kind, base_name, item.project))
-        if recorded is not None and recorded <= now:
-            candidates.append(recorded)
+        if recorded is None and history_name is not None:
+            mapped = history_name(item.kind, base_name, item.scope)
+            recorded = first_seen.get((agent, item.kind, mapped, item.project))
+        if recorded is not None and recorded > now:
+            recorded = None
+
+    mtime = None
     if item.path:
         try:
-            mtime = datetime.fromtimestamp(os.stat(item.path).st_mtime, timezone.utc)
+            candidate = datetime.fromtimestamp(os.stat(item.path).st_mtime, timezone.utc)
         except (OSError, OverflowError, ValueError):
-            mtime = None
-        if mtime is not None and mtime <= now:
-            candidates.append(mtime)
-    return min(candidates) if candidates else None
+            candidate = None
+        if candidate is not None and candidate <= now:
+            mtime = candidate
+
+    if recorded is not None:
+        if baseline is not None and recorded <= baseline:
+            # Already present at the start of history: only a pre-baseline mtime keeps it "new".
+            return mtime if (mtime is not None and mtime < baseline) else None
+        return min(recorded, mtime) if mtime is not None else recorded
+
+    if mtime is not None:
+        return mtime
+    return now if baseline is not None else None
+
+
+def _grace_cutoff(now: datetime, grace_days: int) -> datetime:
+    try:
+        return now - timedelta(days=grace_days)
+    except OverflowError:
+        return datetime(1, 1, 1, tzinfo=timezone.utc)
 
 
 def assign_verdicts(
@@ -284,9 +323,11 @@ def assign_verdicts(
     now: datetime | None = None,
     agent: str = "",
     first_seen: dict[tuple[str, str, str, str], datetime] | None = None,
+    baselines: dict[str, datetime] | None = None,
+    history_name: Callable[[str, str, str], str] | None = None,
 ) -> None:
     trackable_plugins = {i.source for i in items if i.kind in COMPONENT_KINDS and i.source and i.enabled}
-    cutoff = (now - timedelta(days=grace_days)) if (grace_days > 0 and now is not None) else None
+    cutoff = _grace_cutoff(now, grace_days) if (grace_days > 0 and now is not None) else None
     for item in items:
         blind = item.kind not in usage_kinds
         if item.kind == "plugin" and item.enabled and item.source not in trackable_plugins:
@@ -294,7 +335,11 @@ def assign_verdicts(
         if blind:
             item.verdict = "unknown"
         elif item.uses == 0:
-            seen = _item_first_seen(agent, item, first_seen, now) if (cutoff is not None and now is not None) else None
+            seen = (
+                _item_first_seen(agent, item, first_seen, baselines, now, history_name)
+                if (cutoff is not None and now is not None)
+                else None
+            )
             if cutoff is not None and seen is not None and seen > cutoff and item.scope != "builtin":
                 item.verdict = "new"
             else:

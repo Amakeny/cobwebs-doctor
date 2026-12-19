@@ -7,7 +7,7 @@ import hashlib
 import json
 import re
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__, core, report_md, snapshot
@@ -195,15 +195,36 @@ def main(argv: list[str] | None = None, now: datetime | None = None, home: Path 
             print(f"warning: {name}: no data directory found, skipped", file=sys.stderr)
 
     labels = ProjectLabels(snapshot.load_labels(folder))
-    first_seen = snapshot.first_seen(folder) if args.grace_days > 0 else {}
+    run_now = now or datetime.now(timezone.utc)
+    if args.grace_days > 0:
+        first_seen, baselines = snapshot.history_index(folder, now=run_now)
+    else:
+        first_seen, baselines = {}, {}
+
+    def history_name(kind: str, name: str, scope: str) -> str:
+        # Match redacted snapshot names (e.g. UUID connectors, nested skill folder prefixes).
+        dummy = {
+            "agents": {
+                "_": {
+                    "warnings": [],
+                    "unmatched_usage": [],
+                    "items": [{"kind": kind, "name": name, "scope": scope, "source": "", "aliases": [], "path": None}],
+                }
+            },
+            "projects": {},
+        }
+        return redact(dummy, home, show_paths=False)["agents"]["_"]["items"][0]["name"]
+
     result = core.scan(
         adapters,
         days=args.days,
         rare=args.rare,
-        now=now,
+        now=run_now,
         labels=labels,
         grace_days=args.grace_days,
         first_seen=first_seen,
+        baselines=baselines,
+        history_name=history_name,
     )
     result.projects = dict(sorted(labels.folders.items()))
     data = redact(result.to_dict(), home, args.show_paths)

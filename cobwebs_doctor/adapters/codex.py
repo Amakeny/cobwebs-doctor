@@ -1,9 +1,10 @@
 """OpenAI Codex CLI adapter (experimental).
 
-Data root: ``CODEX_HOME``, default ``~/.codex``.
+Data root: ``CODEX_HOME`` (single path, not comma-separated), default
+``~/.codex``.
 
-Documented transcript layout (not yet verified against real transcripts on the
-maintainer's machine):
+Documented transcript layout (verified against ``openai/codex`` sources, not
+yet verified against real transcripts on the maintainer's machine):
 - ``<root>/sessions/**/rollout-*.jsonl`` (and ``.jsonl.zst`` on Python >= 3.14)
 - ``<root>/archived_sessions/**/rollout-*.jsonl`` (and ``.jsonl.zst``)
 When both plain ``.jsonl`` and ``.jsonl.zst`` exist for the same relative
@@ -13,17 +14,20 @@ rollout, plain ``.jsonl`` wins. When the same rollout exists in both
 SQLite state files in ``CODEX_HOME`` (``*.sqlite``) have no stable documented
 transcript schema and are not read.
 
-From transcripts only ids, timestamps, tool names, project ``cwd``, token counts
-and compaction markers are kept. Prompt and response text are never stored.
+From transcripts only ids, timestamps, tool/namespace names, ``<skill><name>``
+mentions, project ``cwd``, token counts and compaction markers are kept. Prompt
+and response text are never stored.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import Mapping, Sequence
 
 from ..model import Item, SessionStat, UsageEvent
 from .base import (
@@ -41,10 +45,10 @@ from .base import (
     iter_jsonl_zst,
     markdown_item,
     mtime_since,
-    normalize_mcp,
     parse_time,
     path_key,
     read_json,
+    read_text,
     read_toml,
     register,
     rules_item,
@@ -52,11 +56,18 @@ from .base import (
 )
 
 SKILL_PATH = re.compile(r"([^/\\]+)[/\\]+SKILL\.md\b", re.I)
+SKILL_TAG = re.compile(r"<skill>\s*<name>\s*([\w:./-]+)\s*</name>", re.I)
 READ_TOOLS = {"read_file", "view_file"}
 SKILL_TOOLS = {"skill", "use_skill", "activate_skill"}
 SUBAGENT_TOOLS = {"spawn_agent", "collaboration.spawn_agent", "invoke_agent"}
 SHELL_TOOLS = {"shell", "shell_command", "exec_command", "exec"}
 HEADLESS_ORIGINATORS = {"exec", "codex_exec"}
+MAX_SKILL_DEPTH = 6
+
+
+def normalize_codex_mcp(name: str) -> str:
+    """Codex replaces every character outside ``[A-Za-z0-9_]`` (hyphens included) with ``_``."""
+    return re.sub(r"[^A-Za-z0-9_]", "_", name)
 
 
 def _parse_args(raw) -> dict:
@@ -81,6 +92,42 @@ def _skill_from_path(value) -> str:
     return match.group(1) if "skills" in above else ""
 
 
+def _skill_names_from_message(content) -> list[str]:
+    """Extract only ``<skill><name>...</name>`` tags from user message content."""
+    names: list[str] = []
+    if isinstance(content, str):
+        names.extend(SKILL_TAG.findall(content))
+    elif isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                names.extend(SKILL_TAG.findall(block["text"]))
+            elif isinstance(block, str):
+                names.extend(SKILL_TAG.findall(block))
+    return names
+
+
+def _iter_skill_files(folder: Path, max_depth: int = MAX_SKILL_DEPTH) -> list[Path]:
+    """Find ``SKILL.md`` recursively up to ``max_depth``, skipping dot-directories."""
+    if not folder.is_dir():
+        return []
+    found: list[Path] = []
+    queue: list[tuple[Path, int]] = [(folder, 0)]
+    while queue:
+        current, depth = queue.pop(0)
+        try:
+            entries = sorted(current.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith(".") or is_secret_path(entry):
+                continue
+            if entry.is_file() and entry.name == "SKILL.md" and depth >= 1:
+                found.append(entry)
+            elif entry.is_dir() and depth < max_depth:
+                queue.append((entry, depth + 1))
+    return sorted(found)
+
+
 @dataclass
 class _Scan:
     events: list[UsageEvent] = field(default_factory=list)
@@ -88,7 +135,6 @@ class _Scan:
     projects: dict[str, Path] = field(default_factory=dict)
     seen_calls: set[str] = field(default_factory=set)
     transcripts_found: int = 0
-    skill_from_tool: bool = False
 
 
 @register
@@ -96,10 +142,25 @@ class CodexAdapter(Adapter):
     name = "codex"
     experimental = True
     env_var = "CODEX_HOME"
-    usage_kinds = frozenset({"skill", "subagent", "mcp_server"})
+    usage_kinds = frozenset({"skill", "subagent", "mcp_server", "plugin"})
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+    def __init__(
+        self,
+        roots: Sequence[Path] | None = None,
+        home: Path | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> None:
+        self.home = Path(home) if home else Path.home()
+        self.env = os.environ if env is None else env
+        if roots:
+            self.roots = [Path(r).expanduser() for r in roots]
+        else:
+            # Codex treats CODEX_HOME as a single path (never comma-separated).
+            override = self.env.get(self.env_var, "").strip()
+            self.roots = [Path(override).expanduser()] if override else self.default_roots()
+        from collections import Counter
+
+        self._warnings = Counter()
         self._scan_since: datetime | None = None
         self._scan_result = _Scan()
 
@@ -219,20 +280,30 @@ class CodexAdapter(Adapter):
                     if total > 0:
                         first_tokens_seen = True
                         startup = None if started_before else total
-            elif kind == "response_item" and payload.get("type") in ("function_call", "custom_tool_call"):
-                call_id = payload.get("call_id")
-                if isinstance(call_id, str) and call_id:
-                    if call_id in scan.seen_calls:
+            elif kind == "response_item":
+                ptype = payload.get("type")
+                if ptype == "message" and payload.get("role") == "user":
+                    for skill_name in _skill_names_from_message(payload.get("content")):
+                        scan.events.append(UsageEvent("skill", skill_name, when, session_id, cwd))
+                elif ptype in ("function_call", "custom_tool_call"):
+                    call_id = payload.get("call_id")
+                    if isinstance(call_id, str) and call_id:
+                        if call_id in scan.seen_calls:
+                            continue
+                        scan.seen_calls.add(call_id)
+                    tool = payload.get("name")
+                    if not isinstance(tool, str):
                         continue
-                    scan.seen_calls.add(call_id)
-                tool = payload.get("name")
-                if not isinstance(tool, str):
-                    continue
-                args = _parse_args(payload.get("arguments"))
-                for event_kind, name in self._classify(tool, args):
-                    if event_kind == "skill":
-                        scan.skill_from_tool = True
-                    scan.events.append(UsageEvent(event_kind, name, when, session_id, cwd))
+                    namespace = payload.get("namespace") if isinstance(payload.get("namespace"), str) else ""
+                    raw_args = (
+                        payload.get("input")
+                        if ptype == "custom_tool_call" and "input" in payload
+                        else payload.get("arguments")
+                    )
+                    args = _parse_args(raw_args)
+                    raw_text = raw_args if isinstance(raw_args, str) else ""
+                    for event_kind, name in self._classify(tool, namespace, args, raw_text):
+                        scan.events.append(UsageEvent(event_kind, name, when, session_id, cwd))
 
         if start is None:
             return
@@ -248,7 +319,14 @@ class CodexAdapter(Adapter):
         )
 
     @staticmethod
-    def _classify(tool: str, args: dict) -> list[tuple[str, str]]:
+    def _classify(tool: str, namespace: str, args: dict, raw_text: str = "") -> list[tuple[str, str]]:
+        if namespace.startswith("mcp__"):
+            server = namespace[5:].strip("_")
+            if "__" in namespace[5:]:
+                server = namespace.split("__", 2)[1]
+            if server and not server.startswith(MCP_APP_PREFIX):
+                return [("mcp_server", server)]
+            return []
         if tool.startswith("mcp__"):
             parts = tool.split("__")
             if len(parts) >= 2 and parts[1] and not parts[1].startswith(MCP_APP_PREFIX):
@@ -264,7 +342,7 @@ class CodexAdapter(Adapter):
             skill = _skill_from_path(args.get("path") or args.get("Path") or args.get("AbsolutePath"))
             return [("skill", skill)] if skill else []
         if tool in SHELL_TOOLS:
-            command = args.get("cmd") or args.get("command") or ""
+            command = args.get("cmd") or args.get("command") or raw_text
             skill = _skill_from_path(" ".join(command) if isinstance(command, list) else command)
             return [("skill", skill)] if skill else []
         return []
@@ -279,23 +357,20 @@ class CodexAdapter(Adapter):
         claude_paths: set[str],
         claude_digests: set[str],
         shared_hits: list[str],
+        source: str = "",
     ) -> list[Item]:
-        if not folder.is_dir():
-            return []
         found: list[Item] = []
-        for path in sorted(folder.glob("*/SKILL.md")):
-            if path.parent.name.startswith(".") or is_secret_path(path):
-                continue
+        for path in _iter_skill_files(folder):
             key = path_key(path)
             if key in seen_paths:
                 continue
             seen_paths.add(key)
             if scope != "builtin" and (key in claude_paths or file_sha256(path) in claude_digests):
                 shared_hits.append(path.parent.name)
-            found.append(markdown_item("skill", path.parent.name, path, scope, self))
+            found.append(markdown_item("skill", path.parent.name, path, scope, self, source=source))
         return found
 
-    def _agents(self, folder: Path, scope: str) -> list[Item]:
+    def _agents(self, folder: Path, scope: str, source: str = "") -> list[Item]:
         if not folder.is_dir():
             return []
         found: list[Item] = []
@@ -308,6 +383,7 @@ class CodexAdapter(Adapter):
                     kind="subagent",
                     name=name,
                     scope=scope,
+                    source=source,
                     path=str(path),
                     always_loaded=bool(description),
                     size_bytes=file_size(path),
@@ -316,9 +392,31 @@ class CodexAdapter(Adapter):
             )
         return found
 
-    def _mcp_from(self, config: dict, scope: str) -> list[Item]:
+    @staticmethod
+    def _agents_from_config(config: dict, scope: str) -> list[Item]:
         found: list[Item] = []
-        for name, entry in as_dict(config.get("mcp_servers")).items():
+        for name, entry in as_dict(config.get("agents")).items():
+            meta = as_dict(entry)
+            if not meta:
+                continue
+            description = str(meta.get("description") or "")
+            found.append(
+                Item(
+                    kind="subagent",
+                    name=str(name),
+                    scope=scope,
+                    always_loaded=bool(description),
+                    est_tokens=est_tokens(len(f"- {name}: {description}")) if description else 0,
+                )
+            )
+        return found
+
+    def _mcp_from(self, container: dict, scope: str, source: str = "") -> list[Item]:
+        found: list[Item] = []
+        servers = container.get("mcp_servers")
+        if not isinstance(servers, dict):
+            servers = as_dict(container.get("mcpServers"))
+        for name, entry in servers.items():
             meta = as_dict(entry)
             enabled = not meta.get("disabled") and meta.get("enabled", True) is not False
             found.append(
@@ -326,24 +424,72 @@ class CodexAdapter(Adapter):
                     kind="mcp_server",
                     name=str(name),
                     scope=scope,
+                    source=source,
                     enabled=enabled,
                     always_loaded=enabled,
-                    aliases=(normalize_mcp(str(name)),),
+                    aliases=(normalize_codex_mcp(str(name)),),
                 )
             )
         return found
 
-    def _plugin_manifest(self, folder: Path, scope: str) -> list[Item]:
-        manifest = read_json(folder / ".codex-plugin" / "plugin.json", self)
-        if not isinstance(manifest, dict):
+    def _plugins_cache(
+        self,
+        root: Path,
+        config: dict,
+        seen_paths: set[str],
+        claude_paths: set[str],
+        claude_digests: set[str],
+        shared_hits: list[str],
+    ) -> list[Item]:
+        """Installed Codex plugins live under ``$CODEX_HOME/plugins/cache/<marketplace>/<plugin>/<version>/``."""
+        cache = root / "plugins" / "cache"
+        if not cache.is_dir():
             return []
-        name = str(manifest.get("name") or folder.name)
-        return [Item(kind="plugin", name=name, scope=scope, source=name, path=str(folder / ".codex-plugin" / "plugin.json"))]
+        states = as_dict(config.get("plugins"))
+        items: list[Item] = []
+        for marketplace in sorted(p for p in cache.iterdir() if p.is_dir()):
+            for plugin_dir in sorted(p for p in marketplace.iterdir() if p.is_dir()):
+                versions = sorted(p for p in plugin_dir.iterdir() if p.is_dir())
+                if not versions:
+                    continue
+                install = versions[-1]
+                key = f"{plugin_dir.name}@{marketplace.name}"
+                cfg = as_dict(states.get(key))
+                active = cfg.get("enabled", True) is not False
+                manifest = as_dict(read_json(install / ".codex-plugin" / "plugin.json", self))
+                plugin_name = str(manifest.get("name") or plugin_dir.name)
+                items.append(
+                    Item(
+                        kind="plugin",
+                        name=key,
+                        scope="user",
+                        source=plugin_name,
+                        path=str(install),
+                        enabled=active,
+                    )
+                )
+                if not active:
+                    continue
+                items += self._skills(
+                    install / "skills", "plugin", seen_paths, claude_paths, claude_digests, shared_hits, source=plugin_name
+                )
+                items += self._agents(install / "agents", "plugin", source=plugin_name)
+                mcp_cfg = as_dict(read_json(install / ".mcp.json", self))
+                items += self._mcp_from(mcp_cfg, "plugin", source=plugin_name)
+                if isinstance(manifest.get("mcpServers"), dict):
+                    items += self._mcp_from(manifest, "plugin", source=plugin_name)
+                hooks_cfg = as_dict(read_json(install / "hooks" / "hooks.json", self))
+                items += hook_items(hooks_cfg.get("hooks", hooks_cfg), "plugin", source=plugin_name)
+                if isinstance(manifest.get("hooks"), dict):
+                    items += hook_items(manifest["hooks"], "plugin", source=plugin_name)
+        return items
 
     def _rules(self, folder: Path, scope: str, seen_rules: set[str]) -> list[Item]:
         override = folder / "AGENTS.override.md"
-        target = override if override.is_file() else folder / "AGENTS.md"
-        return rules_item(target.name, target, scope, self, seen_rules)
+        # An empty AGENTS.override.md must not hide AGENTS.md.
+        if override.is_file() and read_text(override, self).strip():
+            return rules_item(override.name, override, scope, self, seen_rules)
+        return rules_item("AGENTS.md", folder / "AGENTS.md", scope, self, seen_rules)
 
     def inventory(self) -> list[Item]:
         scan = self._scan_result
@@ -355,13 +501,14 @@ class CodexAdapter(Adapter):
 
         # User-installed items come before built-ins so user overrides win.
         for root in self.roots:
+            config = as_dict(read_toml(root / "config.toml", self))
             items += self._skills(root / "skills", "user", seen_paths, claude_paths, claude_digests, shared_hits)
             items += self._agents(root / "agents", "user")
-            config = as_dict(read_toml(root / "config.toml", self))
+            items += self._agents_from_config(config, "user")
             items += self._mcp_from(config, "user")
             hooks = as_dict(read_json(root / "hooks.json", self))
             items += hook_items(hooks.get("hooks", hooks), "user")
-            items += self._plugin_manifest(root, "user")
+            items += self._plugins_cache(root, config, seen_paths, claude_paths, claude_digests, shared_hits)
             items += self._rules(root, "user", seen_rules)
 
         items += self._skills(self.home / ".agents" / "skills", "user", seen_paths, claude_paths, claude_digests, shared_hits)
@@ -375,18 +522,18 @@ class CodexAdapter(Adapter):
             own: list[Item] = []
             config_dir = project / ".codex"
             if config_dir.is_dir():
+                config = as_dict(read_toml(config_dir / "config.toml", self))
                 own += self._skills(
                     config_dir / "skills", "project", seen_paths, claude_paths, claude_digests, shared_hits
                 )
                 own += self._agents(config_dir / "agents", "project")
-                config = as_dict(read_toml(config_dir / "config.toml", self))
+                own += self._agents_from_config(config, "project")
                 own += self._mcp_from(config, "project")
                 hooks = as_dict(read_json(config_dir / "hooks.json", self))
                 own += hook_items(hooks.get("hooks", hooks), "project")
             own += self._skills(
                 project / ".agents" / "skills", "project", seen_paths, claude_paths, claude_digests, shared_hits
             )
-            own += self._plugin_manifest(project, "project")
             own += self._rules(project, "project", seen_rules)
             for item in own:
                 item.project = str(project)
@@ -402,8 +549,8 @@ class CodexAdapter(Adapter):
                 f"{len(shared_hits)} skill(s) match a Claude Code skill file (same path or content); "
                 "counted per agent so local usage and overhead stay accurate"
             )
-        if scan.skill_from_tool:
-            self.warn("skill use is inferred from tool calls referencing SKILL.md; injected skills are not seen")
+        if any(i.kind == "skill" for i in items):
+            self.warn("skill use is inferred from <skill> blocks and tool calls referencing SKILL.md; other skill mentions may not be seen")
         if any(i.kind == "mcp_server" for i in items):
             self.warn("MCP tool definitions are not sized: their token cost is not in the estimate")
         return items

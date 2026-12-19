@@ -88,8 +88,9 @@ def _secret_name(path: Path) -> bool:
     name = path.name.lower()
     return (
         "credentials" in name
-        or name.endswith((".credentials.json", "oauth-token", "oauth_creds.json", "oauth_token.json"))
-        or name in {"auth.json", "credentials.json", "google_accounts.json"}
+        or "oauth-tokens" in name
+        or name.endswith((".credentials.json", "oauth-token", "oauth_creds.json", "oauth_token.json", "-tokens.json"))
+        or name in {"auth.json", "credentials.json", "google_accounts.json", "token.json"}
     )
 
 
@@ -245,14 +246,124 @@ def _split_toml_path(text: str) -> list[str]:
     return parts
 
 
+def _split_top_level(text: str, sep: str) -> list[str]:
+    parts: list[str] = []
+    current: list[str] = []
+    quote = None
+    escaped = False
+    depth = 0
+    for ch in text:
+        if escaped:
+            current.append(ch)
+            escaped = False
+            continue
+        if quote == '"' and ch == "\\":
+            current.append(ch)
+            escaped = True
+            continue
+        if quote:
+            current.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            current.append(ch)
+        elif ch in "[{":
+            depth += 1
+            current.append(ch)
+        elif ch in "]}":
+            depth = max(0, depth - 1)
+            current.append(ch)
+        elif ch == sep and depth == 0:
+            part = "".join(current).strip()
+            if part:
+                parts.append(part)
+            current = []
+        else:
+            current.append(ch)
+    part = "".join(current).strip()
+    if part:
+        parts.append(part)
+    return parts
+
+
+def _bracket_balance(text: str) -> int:
+    """Net ``[`` minus ``]`` outside quoted strings."""
+    quote = None
+    escaped = False
+    balance = 0
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if quote == '"' and ch == "\\":
+            escaped = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = None
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == "[":
+            balance += 1
+        elif ch == "]":
+            balance -= 1
+    return balance
+
+
+def _has_unescaped_delim(text: str, delim: str, start: int = 0) -> bool:
+    pos = start
+    while pos <= len(text) - len(delim):
+        idx = text.find(delim, pos)
+        if idx == -1:
+            return False
+        if delim == '"""':
+            slashes = 0
+            k = idx - 1
+            while k >= 0 and text[k] == "\\":
+                slashes += 1
+                k -= 1
+            if slashes % 2 == 1:
+                pos = idx + 1
+                continue
+        return True
+    return False
+
+
+def _parse_inline_table(raw: str) -> dict:
+    inner = raw.strip()[1:-1].strip()
+    result: dict = {}
+    if not inner:
+        return result
+    for entry in _split_top_level(inner, ","):
+        if "=" not in entry:
+            raise ValueError("expected key = value in inline table")
+        key_text, val_text = entry.split("=", 1)
+        keys = _split_toml_path(key_text)
+        target = result
+        for key in keys[:-1]:
+            node = target.get(key)
+            if not isinstance(node, dict):
+                node = {}
+                target[key] = node
+            target = node
+        if keys:
+            target[keys[-1]] = _parse_toml_scalar(val_text)
+    return result
+
+
 def _parse_toml_scalar(raw: str):
     value = raw.strip()
     if not value:
         return ""
     if value.startswith(('"""', "'''")):
         delim = value[:3]
-        if len(value) >= 6 and value.endswith(delim):
-            return value[3:-3]
+        if len(value) >= 6 and value.endswith(delim) and _has_unescaped_delim(value, delim, len(value) - 3):
+            inner = value[3:-3]
+            if delim == '"""':
+                inner = inner.replace(r'\"', '"').replace(r"\\", "\\")
+            return inner
         return value[3:]
     if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
         try:
@@ -261,6 +372,8 @@ def _parse_toml_scalar(raw: str):
             return value[1:-1]
     if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
         return value[1:-1]
+    if value.startswith("{") and value.endswith("}"):
+        return _parse_inline_table(value)
     low = value.lower()
     if low == "true":
         return True
@@ -272,9 +385,13 @@ def _parse_toml_scalar(raw: str):
 
 
 def _parse_toml_minimal(text: str) -> dict:
-    """Small stdlib TOML fallback for Python 3.10 (tables, strings, bools, ints)."""
+    """Small stdlib TOML fallback for Python 3.10 (tables, inline tables, strings, bools, ints).
+
+    Array-of-tables (``[[...]]``) entries are skipped so their keys cannot leak
+    into the preceding ``[table]``.
+    """
     root: dict = {}
-    table = root
+    table: dict | None = root
     lines = text.splitlines()
     index = 0
     while index < len(lines):
@@ -282,7 +399,10 @@ def _parse_toml_minimal(text: str) -> dict:
         index += 1
         if not stripped:
             continue
-        if stripped.startswith("[") and stripped.endswith("]") and not stripped.startswith("[["):
+        if stripped.startswith("[[") and stripped.endswith("]]"):
+            table = None  # skip [[array_of_tables]] body until next [table]
+            continue
+        if stripped.startswith("[") and stripped.endswith("]"):
             keys = _split_toml_path(stripped[1:-1])
             if not keys:
                 continue
@@ -294,35 +414,35 @@ def _parse_toml_minimal(text: str) -> dict:
                     table[key] = node
                 table = node
             continue
-        if stripped.startswith("[[") and stripped.endswith("]]"):
-            continue
         if "=" not in stripped:
             raise ValueError("expected key = value")
         key_text, raw = stripped.split("=", 1)
-        keys = _split_toml_path(key_text)
-        if not keys:
-            continue
         value_text = raw.strip()
-        if value_text.startswith("[") and value_text.count("[") > value_text.count("]"):
-            depth = value_text.count("[") - value_text.count("]")
-            chunks = [value_text]
-            while index < len(lines) and depth > 0:
-                nxt = _strip_toml_comment(lines[index]).strip()
-                index += 1
-                depth += nxt.count("[") - nxt.count("]")
-                chunks.append(nxt)
-            value_text = " ".join(chunks)
-        elif value_text.startswith(('"""', "'''")):
+        if value_text.startswith(('"""', "'''")):
             delim = value_text[:3]
-            if value_text.count(delim) < 2:
+            if not _has_unescaped_delim(value_text, delim, 3):
                 chunks = [value_text]
                 while index < len(lines):
                     nxt = lines[index]
                     index += 1
                     chunks.append(nxt)
-                    if delim in nxt:
+                    if _has_unescaped_delim(nxt, delim):
                         break
                 value_text = "\n".join(chunks)
+        elif value_text.startswith("[") and _bracket_balance(value_text) > 0:
+            depth = _bracket_balance(value_text)
+            chunks = [value_text]
+            while index < len(lines) and depth > 0:
+                nxt = _strip_toml_comment(lines[index]).strip()
+                index += 1
+                depth += _bracket_balance(nxt)
+                chunks.append(nxt)
+            value_text = " ".join(chunks)
+        if table is None:
+            continue
+        keys = _split_toml_path(key_text)
+        if not keys:
+            continue
         target = table
         for key in keys[:-1]:
             node = target.get(key)

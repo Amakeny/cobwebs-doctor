@@ -66,9 +66,18 @@ def save_labels(folder: Path, labels: dict) -> None:
     (folder / "projects.json").write_text(json.dumps(labels, indent=1), encoding="utf-8")
 
 
-def first_seen(folder: Path) -> dict[tuple[str, str, str, str], datetime]:
-    """Earliest snapshot timestamp per ``(agent, kind, base_name, project)``."""
+def history_index(
+    folder: Path, now: datetime | None = None
+) -> tuple[dict[tuple[str, str, str, str], datetime], dict[str, datetime]]:
+    """Return ``(first_seen, baselines)`` from snapshots strictly up to ``now``.
+
+    ``first_seen`` maps ``(agent, kind, base_name, project)`` to the earliest
+    snapshot timestamp containing that item. ``baselines`` maps each ``agent``
+    to its earliest snapshot timestamp, so path-less items already present when
+    history began are not mislabelled ``new`` on subsequent runs.
+    """
     earliest: dict[tuple[str, str, str, str], datetime] = {}
+    baselines: dict[str, datetime] = {}
     for path in history(folder):
         data = load(path)
         if not data:
@@ -82,7 +91,11 @@ def first_seen(folder: Path) -> dict[tuple[str, str, str, str], datetime]:
             continue
         if when.tzinfo is None:
             when = when.replace(tzinfo=timezone.utc)
+        if now is not None and when > now:
+            continue
         for agent, report in data.get("agents", {}).items():
+            if agent not in baselines or when < baselines[agent]:
+                baselines[agent] = when
             for item in report.get("items", []):
                 project = str(item.get("project") or "")
                 raw_name = str(item.get("name") or "")
@@ -90,7 +103,12 @@ def first_seen(folder: Path) -> dict[tuple[str, str, str, str], datetime]:
                 key = (agent, str(item.get("kind") or ""), base_name, project)
                 if key not in earliest or when < earliest[key]:
                     earliest[key] = when
-    return earliest
+    return earliest, baselines
+
+
+def first_seen(folder: Path, now: datetime | None = None) -> dict[tuple[str, str, str, str], datetime]:
+    """Earliest snapshot timestamp per ``(agent, kind, base_name, project)``."""
+    return history_index(folder, now=now)[0]
 
 
 def latest_before(folder: Path, date: str) -> dict | None:

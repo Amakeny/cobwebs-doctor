@@ -1,4 +1,4 @@
-"""Tests for the separate built-in table and grace period (commit B)."""
+"""Tests for the separate built-in table and grace period (commit B + M3 fixes)."""
 
 import contextlib
 import io
@@ -45,14 +45,17 @@ def _touch_at(path: Path, when) -> str:
 
 class BuiltinTableTest(TempDirTest):
     def test_builtin_items_separated_from_cobwebs_but_kept_in_overhead(self):
+        recent = _touch_at(self.tmp / "builtin" / "SKILL.md", NOW - timedelta(days=1))
         items = [
-            Item("skill", "shipped", "builtin", always_loaded=True, est_tokens=40),
+            Item("skill", "shipped", "builtin", path=recent, always_loaded=True, est_tokens=40),
             Item("subagent", "shipped-agent", "builtin", always_loaded=True, est_tokens=30),
             Item("skill", "user-old", "user", always_loaded=True, est_tokens=20),
             Item("hook", "h", "user"),
         ]
         snap = core.scan([_DummyAdapter(items, home=self.tmp)], days=30, rare=3, now=NOW, grace_days=14)
         report = snap.agents["dummy"]
+        # Built-in must stay "unused", never "new", even with a fresh mtime
+        self.assertEqual(next(i for i in report.items if i.name == "shipped").verdict, "unused")
         self.assertEqual(report.counts["builtin"], 2)
         self.assertEqual(report.counts["unused"], 1)
         self.assertEqual(report.counts["unknown"], 1)
@@ -76,7 +79,6 @@ class BuiltinTableTest(TempDirTest):
         self.assertNotIn("shipped", cobwebs_part)
         self.assertIn("shipped", builtin_part)
         self.assertIn("shipped-agent", builtin_part)
-        self.assertIn("Built-in", md)
 
 
 class GracePeriodTest(TempDirTest):
@@ -88,7 +90,9 @@ class GracePeriodTest(TempDirTest):
             Item("skill", "old", "user", path=old),
             Item("mcp_server", "no-path-srv", "user"),
         ]
-        snap = core.scan([_DummyAdapter(items, home=self.tmp)], days=30, rare=3, now=NOW, grace_days=14)
+        # Default grace_days must be 14
+        snap = core.scan([_DummyAdapter(items, home=self.tmp)], days=30, rare=3, now=NOW)
+        self.assertEqual(snap.grace_days, 14)
         verdicts = {i.name: i.verdict for i in snap.agents["dummy"].items}
         self.assertEqual(verdicts, {"fresh": "new", "old": "unused", "no-path-srv": "unused"})
         self.assertEqual(snap.agents["dummy"].counts["new"], 1)
@@ -112,14 +116,16 @@ class GracePeriodTest(TempDirTest):
         self.assertEqual(snap_off.agents["dummy"].items[0].verdict, "unused")
         self.assertIn("Grace period disabled.", report_md.render(snap_off.to_dict()))
 
-    def test_snapshot_history_wins_when_older_than_mtime_and_covers_pathless_items(self):
+    def test_baseline_and_future_snapshots(self):
         history = self.tmp / "snaps"
-        old_day = (NOW - timedelta(days=20)).date().isoformat()
-        recent_day = (NOW - timedelta(days=3)).date().isoformat()
+        baseline_day = (NOW - timedelta(days=20)).date().isoformat()
+        added_day = (NOW - timedelta(days=3)).date().isoformat()
+        future_day = (NOW + timedelta(days=5)).date().isoformat()
+        # Baseline snapshot (20 days ago)
         snapshot.write(
             {
                 "schema_version": 1,
-                "generated_at": f"{old_day}T10:00:00+00:00",
+                "generated_at": f"{baseline_day}T10:00:00+00:00",
                 "window_days": 30,
                 "rare_threshold": 3,
                 "agents": {
@@ -133,26 +139,49 @@ class GracePeriodTest(TempDirTest):
             },
             history,
         )
+        # Later snapshot (3 days ago)
         snapshot.write(
             {
                 "schema_version": 1,
-                "generated_at": f"{recent_day}T10:00:00+00:00",
+                "generated_at": f"{added_day}T10:00:00+00:00",
                 "window_days": 30,
                 "rare_threshold": 3,
-                "agents": {"dummy": {"items": [{"kind": "mcp_server", "name": "new-srv", "project": "", "verdict": "new"}]}},
+                "agents": {
+                    "dummy": {
+                        "items": [
+                            {"kind": "mcp_server", "name": "old-srv", "project": "", "verdict": "unused"},
+                            {"kind": "mcp_server", "name": "added-srv", "project": "", "verdict": "new"},
+                        ]
+                    }
+                },
+            },
+            history,
+        )
+        # Future snapshot must be ignored
+        snapshot.write(
+            {
+                "schema_version": 1,
+                "generated_at": f"{future_day}T10:00:00+00:00",
+                "window_days": 30,
+                "rare_threshold": 3,
+                "agents": {"dummy": {"items": [{"kind": "mcp_server", "name": "future-srv", "project": "", "verdict": "unused"}]}},
             },
             history,
         )
         (history / "snapshot-2026-01-25.json").write_text("bad json", encoding="utf-8")
 
-        seen = snapshot.first_seen(history)
+        seen, baselines = snapshot.history_index(history, now=NOW)
+        self.assertNotIn(("dummy", "mcp_server", "future-srv", ""), seen)
+        # Earliest snapshot beats latest snapshot for old-srv
+        self.assertEqual(seen[("dummy", "mcp_server", "old-srv", "")].date().isoformat(), baseline_day)
+
         edited = _touch_at(self.tmp / "edited" / "SKILL.md", NOW - timedelta(days=1))
         items = [
             Item("skill", "edited", "project", path=edited, project="project-1"),
             Item("mcp_server", "old-srv", "user"),
-            Item("mcp_server", "new-srv", "user"),
+            Item("mcp_server", "added-srv", "user"),
+            Item("mcp_server", "brand-new-srv", "user"),
         ]
-        # Directly call assign_verdicts since project label is already set
         core.assign_verdicts(
             items,
             frozenset({"skill", "mcp_server"}),
@@ -161,8 +190,75 @@ class GracePeriodTest(TempDirTest):
             now=NOW,
             agent="dummy",
             first_seen=seen,
+            baselines=baselines,
         )
-        self.assertEqual({i.name: i.verdict for i in items}, {"edited": "unused", "old-srv": "unused", "new-srv": "new"})
+        self.assertEqual(
+            {i.name: i.verdict for i in items},
+            {
+                "edited": "unused",  # in baseline, edited later
+                "old-srv": "unused",  # in baseline (not overridden by 3-day-old snapshot)
+                "added-srv": "new",  # first appeared after baseline, 3 days ago
+                "brand-new-srv": "new",  # absent from history while baseline exists
+            },
+        )
+
+    def test_multi_run_cli_grace_period_baseline_b4(self):
+        # Directly reproduces B4: old path-less MCP server must stay "unused" on run 1, 2 and 3.
+        root = self.tmp / "codex-home"
+        cfg = root / "config.toml"
+        write_text = '[mcp_servers.old_srv]\ncommand = "npx"\n'
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(write_text, encoding="utf-8")
+        old_ts = (NOW - timedelta(days=120)).timestamp()
+        os.utime(cfg, (old_ts, old_ts))
+
+        history = self.tmp / "history"
+
+        def run(when) -> dict:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                code = cli.main(
+                    [
+                        "--agents",
+                        "codex",
+                        "--root",
+                        f"codex={root}",
+                        "--snapshot-dir",
+                        str(history),
+                        "--format",
+                        "json",
+                    ],
+                    now=when,
+                    home=self.tmp / "empty-home",
+                )
+            self.assertEqual(code, 0)
+            return {i["name"]: i["verdict"] for i in json.loads(out.getvalue())["agents"]["codex"]["items"]}
+
+        # Run 1 (baseline): unused
+        self.assertEqual(run(NOW)["old_srv"], "unused")
+        # Run 2 (5 minutes later): MUST still be unused (B4!)
+        self.assertEqual(run(NOW + timedelta(minutes=5))["old_srv"], "unused")
+        # Add a second server after baseline exists
+        cfg.write_text(write_text + '\n[mcp_servers.new_srv]\ncommand = "npx"\n', encoding="utf-8")
+        # Run 3 (next day): old_srv still unused, new_srv immediately "new"
+        day2 = run(NOW + timedelta(days=1))
+        self.assertEqual(day2["old_srv"], "unused")
+        self.assertEqual(day2["new_srv"], "new")
+        # Run 4 (16 days later): new_srv expires to unused
+        day17 = run(NOW + timedelta(days=16))
+        self.assertEqual(day17["old_srv"], "unused")
+        self.assertEqual(day17["new_srv"], "unused")
+
+    def test_huge_grace_days_does_not_overflow_m3(self):
+        old = _touch_at(self.tmp / "old" / "SKILL.md", NOW - timedelta(days=365))
+        snap = core.scan(
+            [_DummyAdapter([Item("skill", "old", "user", path=old)], home=self.tmp)],
+            days=30,
+            rare=3,
+            now=NOW,
+            grace_days=1_000_000_000,
+        )
+        self.assertEqual(snap.agents["dummy"].items[0].verdict, "new")
 
     def test_cli_grace_days_flag_validation_and_diff(self):
         with self.assertRaises(SystemExit) as caught, contextlib.redirect_stderr(io.StringIO()):
