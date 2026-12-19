@@ -84,7 +84,7 @@ def is_secret_path(path: Path) -> bool:
     name = path.name.lower()
     return (
         name.startswith((".env", ".secrets"))
-        or name.endswith(".credentials.json")
+        or name.endswith((".credentials.json", "oauth-token"))
         or name in {"auth.json", "credentials.json"}
     )
 
@@ -221,6 +221,61 @@ def frontmatter(path: Path, adapter: Adapter | None = None) -> dict[str, str]:
         elif key and line.startswith((" ", "\t")):
             result[key] = (result[key] + " " + line.strip()).strip()
     return result
+
+
+def path_key(path: Path) -> str:
+    return os.path.normcase(os.path.realpath(path))
+
+
+def add_project(projects: dict[str, Path], raw) -> None:
+    """Remember a project folder that an agent has worked in, if it still exists."""
+    if not isinstance(raw, str) or raw.startswith(("\\\\", "//")):
+        return  # a network share: checking it would touch the network
+    path = Path(raw)
+    try:
+        if path.is_absolute() and path.is_dir():
+            projects.setdefault(path_key(path), path)
+    except (OSError, ValueError):
+        return
+
+
+def markdown_item(
+    kind: str, name: str, path: Path, scope: str, adapter: Adapter, source: str = "", listed: bool = True
+) -> Item:
+    """A skill, agent or command file whose name and description are listed to the model."""
+    meta = frontmatter(path, adapter)
+    listed = listed and meta.get("disable-model-invocation", "").lower() != "true"
+    aliases = (meta["name"],) if meta.get("name") and meta["name"] != name else ()
+    return Item(
+        kind=kind,
+        name=name,
+        scope=scope,
+        source=source,
+        path=str(path),
+        always_loaded=listed,
+        size_bytes=file_size(path),
+        est_tokens=est_tokens(len(f"- {name}: {meta.get('description', '')}")) if listed else 0,
+        aliases=aliases,
+    )
+
+
+def rules_item(name: str, path: Path, scope: str, adapter: Adapter, seen: set[str]) -> list[Item]:
+    """An instruction file, once: the same content reached twice is skipped."""
+    text = read_text(path, adapter) if path.is_file() else ""
+    if not text or text in seen:
+        return []
+    seen.add(text)
+    return [
+        Item(
+            kind="rules_file",
+            name=name,
+            scope=scope,
+            path=str(path),
+            always_loaded=True,
+            size_bytes=file_size(path),
+            est_tokens=est_tokens(len(text)),
+        )
+    ]
 
 
 def normalize_mcp(name: str) -> str:

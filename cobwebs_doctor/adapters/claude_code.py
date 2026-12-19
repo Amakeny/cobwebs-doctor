@@ -23,6 +23,7 @@ from ..model import Item, SessionStat, UsageEvent
 from .base import (
     MCP_APP_PREFIX,
     Adapter,
+    add_project,
     as_dict,
     est_tokens,
     file_size,
@@ -31,6 +32,7 @@ from .base import (
     mtime_since,
     normalize_mcp,
     parse_time,
+    path_key,
     read_json,
     read_text,
     register,
@@ -301,7 +303,7 @@ class ClaudeCodeAdapter(Adapter):
             for name in as_dict(state.get("mcpServers")):
                 mcp.append(self._mcp_item(name, "user"))
             for path, data in as_dict(state.get("projects")).items():
-                self._add_project(projects, path)
+                add_project(projects, path)
                 for name in as_dict(as_dict(data).get("mcpServers")):
                     mcp.append(self._mcp_item(name, "project"))
 
@@ -311,7 +313,7 @@ class ClaudeCodeAdapter(Adapter):
             plugin_names |= installed
 
         for cwd in sorted(self._scan_result.cwds):
-            self._add_project(projects, cwd)
+            add_project(projects, cwd)
 
         rules: list[Item] = []
         seen_files: set[str] = set()
@@ -319,12 +321,12 @@ class ClaudeCodeAdapter(Adapter):
             user_files = [root / "CLAUDE.md", *self._markdown(root / "rules")]
             rules += self._rules(user_files, "user", "", root, seen_files)
 
-        root_dirs = {self._key(r) for r in self.roots}
+        root_dirs = {path_key(r) for r in self.roots}
         for project in projects.values():
-            label = "~" if self._key(project) == self._key(self.home) else project.name
+            label = "~" if path_key(project) == path_key(self.home) else project.name
             files = [project / "CLAUDE.md", project / "CLAUDE.local.md"]
             config = project / ".claude"
-            if config.is_dir() and self._key(config) not in root_dirs:
+            if config.is_dir() and path_key(config) not in root_dirs:
                 settings = {}
                 for filename in ("settings.json", "settings.local.json"):
                     data = as_dict(read_json(config / filename, self))
@@ -348,23 +350,9 @@ class ClaudeCodeAdapter(Adapter):
     def _state_file(self, root: Path) -> dict:
         """``.claude.json`` sits inside a custom root, or next to the default one."""
         path = root / ".claude.json"
-        if not path.is_file() and self._key(root) == self._key(self.home / ".claude"):
+        if not path.is_file() and path_key(root) == path_key(self.home / ".claude"):
             path = self.home / ".claude.json"
         return as_dict(read_json(path, self))
-
-    @staticmethod
-    def _key(path: Path) -> str:
-        return os.path.normcase(os.path.realpath(path))
-
-    def _add_project(self, projects: dict[str, Path], raw: str) -> None:
-        if raw.startswith(("\\\\", "//")):  # a network share: checking it would touch the network
-            return
-        path = Path(raw)
-        try:
-            if path.is_absolute() and path.is_dir():
-                projects.setdefault(self._key(path), path)
-        except OSError:
-            return
 
     def _markdown(self, folder: Path) -> list[Path]:
         return sorted(folder.rglob("*.md")) if folder.is_dir() else []
@@ -655,9 +643,9 @@ class ClaudeCodeAdapter(Adapter):
                 continue
             # The same content reached twice (junction, worktree copy) is one item.
             digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-            if digest in seen or self._key(path) in seen:
+            if digest in seen or path_key(path) in seen:
                 continue
-            seen.update((digest, self._key(path)))
+            seen.update((digest, path_key(path)))
             try:
                 relative = path.relative_to(base).as_posix()
             except ValueError:
@@ -694,7 +682,7 @@ class ClaudeCodeAdapter(Adapter):
         seen: set[str] = set()
         for root in self.roots:
             for path in sorted(root.glob("projects/*/memory/MEMORY.md")):
-                key = self._key(path)
+                key = path_key(path)
                 if key in seen:
                     continue
                 seen.add(key)

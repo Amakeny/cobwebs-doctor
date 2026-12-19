@@ -1,0 +1,25 @@
+{
+ "mcp": {
+  "web search.server": {
+   "type": "local",
+   "environment": {
+    "KEY": "do-not-report-env"
+   }
+  },
+  "mail": {
+   "type": "remote"
+  },
+  "idle-server": {
+   "type": "remote"
+  },
+  "off-server": {
+   "type": "remote",
+   "enabled": false
+  }
+ },
+ "command": {
+  "ship": {
+   "template": "x"
+  }
+ }
+}

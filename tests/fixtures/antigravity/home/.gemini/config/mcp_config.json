@@ -1,0 +1,14 @@
+{
+ "mcpServers": {
+  "unused-server": {
+   "command": "x",
+   "env": {
+    "KEY": "do-not-report-env"
+   }
+  },
+  "off-server": {
+   "command": "x",
+   "disabled": true
+  }
+ }
+}

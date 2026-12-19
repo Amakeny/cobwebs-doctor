@@ -1,0 +1,276 @@
+{
+ "session_v2": [
+  [
+   "s1",
+   null,
+   null,
+   1767571200000,
+   "__PROJECT__"
+  ],
+  [
+   "s2",
+   "s1",
+   null,
+   1767657600000,
+   "__PROJECT__"
+  ],
+  [
+   "s3",
+   null,
+   "s1",
+   1767744000000,
+   "__PROJECT__"
+  ],
+  [
+   "old",
+   null,
+   null,
+   1763683200000,
+   "__PROJECT__"
+  ]
+ ],
+ "session_message": [
+  [
+   "m1",
+   "s1",
+   "user",
+   1,
+   1767571201000,
+   {
+    "text": "SYNTHETIC-PROMPT-MARKER"
+   }
+  ],
+  [
+   "m2",
+   "s1",
+   "assistant",
+   2,
+   1767571202000,
+   {
+    "content": [],
+    "text": "SYNTHETIC-PROMPT-MARKER",
+    "tokens": {
+     "input": 1000,
+     "output": 5,
+     "reasoning": 0,
+     "cache": {
+      "read": 200,
+      "write": 300
+     }
+    }
+   }
+  ],
+  [
+   "m3",
+   "s1",
+   "compaction",
+   3,
+   1767571203000,
+   {
+    "status": "completed"
+   }
+  ],
+  [
+   "m4",
+   "s2",
+   "assistant",
+   1,
+   1767657601000,
+   {
+    "content": [],
+    "text": "SYNTHETIC-PROMPT-MARKER",
+    "tokens": {
+     "input": 700,
+     "output": 5,
+     "reasoning": 0,
+     "cache": {
+      "read": 0,
+      "write": 0
+     }
+    }
+   }
+  ],
+  [
+   "m5",
+   "s3",
+   "user",
+   1,
+   1767571201000,
+   {
+    "text": "SYNTHETIC-PROMPT-MARKER"
+   }
+  ],
+  [
+   "m6",
+   "s3",
+   "assistant",
+   2,
+   1767571202000,
+   {
+    "content": [],
+    "text": "SYNTHETIC-PROMPT-MARKER",
+    "tokens": {
+     "input": 1000,
+     "output": 5,
+     "reasoning": 0,
+     "cache": {
+      "read": 200,
+      "write": 300
+     }
+    }
+   }
+  ],
+  [
+   "m7",
+   "s3",
+   "assistant",
+   3,
+   1767744001000,
+   {
+    "content": [],
+    "text": "SYNTHETIC-PROMPT-MARKER",
+    "tokens": {
+     "input": 5000,
+     "output": 5,
+     "reasoning": 0,
+     "cache": {
+      "read": 0,
+      "write": 0
+     }
+    }
+   }
+  ],
+  [
+   "m8",
+   "old",
+   "assistant",
+   1,
+   1763683200000,
+   {
+    "content": [],
+    "text": "SYNTHETIC-PROMPT-MARKER",
+    "tokens": {
+     "input": 9999,
+     "output": 5,
+     "reasoning": 0,
+     "cache": {
+      "read": 0,
+      "write": 0
+     }
+    }
+   }
+  ]
+ ],
+ "session_part": [
+  [
+   "m2",
+   "s1",
+   "c1",
+   1767571202000,
+   {
+    "type": "tool",
+    "name": "skill",
+    "state": {
+     "status": "completed",
+     "input": {
+      "id": "notes"
+     }
+    }
+   }
+  ],
+  [
+   "m2",
+   "s1",
+   "c2",
+   1767571202000,
+   {
+    "type": "tool",
+    "name": "subagent",
+    "state": {
+     "status": "completed",
+     "input": {
+      "agent": "critic"
+     }
+    }
+   }
+  ],
+  [
+   "m2",
+   "s1",
+   "c3",
+   1767571202000,
+   {
+    "type": "tool",
+    "name": "web_search_server_lookup",
+    "state": {
+     "status": "completed",
+     "input": {}
+    }
+   }
+  ],
+  [
+   "m2",
+   "s1",
+   "c4",
+   1767571202000,
+   {
+    "type": "tool",
+    "name": "execute",
+    "state": {
+     "status": "completed",
+     "input": {
+      "code": "await tools.mail.send({})"
+     }
+    }
+   }
+  ],
+  [
+   "m2",
+   "s1",
+   "c5",
+   1767571202000,
+   {
+    "type": "tool",
+    "name": "read",
+    "state": {
+     "status": "completed",
+     "input": {
+      "path": "x"
+     }
+    }
+   }
+  ],
+  [
+   "m6",
+   "s3",
+   "c1-copy",
+   1767571202000,
+   {
+    "type": "tool",
+    "name": "skill",
+    "state": {
+     "status": "completed",
+     "input": {
+      "id": "notes"
+     }
+    }
+   }
+  ],
+  [
+   "m7",
+   "s3",
+   "c6",
+   1767744001000,
+   {
+    "type": "tool",
+    "name": "skill",
+    "state": {
+     "status": "completed",
+     "input": {
+      "id": "notes"
+     }
+    }
+   }
+  ]
+ ]
+}

@@ -1,0 +1,1 @@
+Synthetic global rules.

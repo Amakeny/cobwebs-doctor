@@ -37,6 +37,7 @@ class TempDirTest(unittest.TestCase):
         replacements = {
             "__ROOT__": (target / "root").as_posix(),
             "__PROJECT__": (target / "project").as_posix(),
+            "__PROJECT_URI__": (target / "project").as_uri(),
         }
         for path in target.rglob("*"):
             if path.is_file() and path.suffix in (".json", ".jsonl"):

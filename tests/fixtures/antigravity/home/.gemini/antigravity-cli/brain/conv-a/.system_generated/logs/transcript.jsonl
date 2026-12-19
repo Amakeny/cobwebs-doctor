@@ -1,0 +1,5 @@
+{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-01-10T10:00:00Z", "content": "SYNTHETIC-PROMPT-MARKER"}
+{"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-01-10T10:00:01Z", "input_tokens": 900, "cache_read_tokens": 100, "content": "SYNTHETIC-PROMPT-MARKER", "tool_calls": [{"name": "read_file", "args": {"Path": "\"C:\\\\fake\\\\skills\\\\notes\\\\SKILL.md\""}}, {"name": "read_file", "args": {"Path": "\"C:\\\\fake\\\\skills\\\\notes\\\\SKILL.md\"", "StartLine": "50"}}, {"name": "call_mcp_tool", "args": {"ServerName": "\"browser\"", "ToolName": "\"open\""}}, {"name": "mcp_task_board_list", "args": {}}, {"name": "invoke_subagent", "args": {"TypeName": "\"helper\""}}, {"name": "read_file", "args": {"Path": "\"C:\\\\fake\\\\README.md\""}}]}
+{"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-01-10T10:00:02Z", "input_tokens": 5000, "cache_read_tokens": 100, "content": "SYNTHETIC-PROMPT-MARKER", "tool_calls": []}
+{"source": "SYSTEM", "type": "CHECKPOINT", "created_at": "2026-01-10T10:00:03Z"}
+{"broken"

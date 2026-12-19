@@ -1,0 +1,10 @@
+{
+ "id": "p1",
+ "projectResources": {
+  "resources": [
+   {
+    "folderUri": "__PROJECT_URI__"
+   }
+  ]
+ }
+}
