@@ -1,0 +1,2 @@
+{"type": "user", "uuid": "p1", "timestamp": "2025-12-01T10:00:00.000Z", "entrypoint": "cli", "cwd": "__PROJECT__", "message": {"role": "user", "content": "old"}}
+{"type": "assistant", "uuid": "u-m4", "timestamp": "2026-01-13T10:00:01.000Z", "entrypoint": "cli", "cwd": "__PROJECT__", "message": {"id": "m4", "model": "test-model", "role": "assistant", "content": [], "usage": {"input_tokens": 10, "cache_creation_input_tokens": 90, "cache_read_input_tokens": 149900, "output_tokens": 7777}}}

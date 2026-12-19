@@ -1,0 +1,17 @@
+{
+  "version": 2,
+  "plugins": {
+    "demo@market": [
+      {
+        "scope": "user",
+        "installPath": "__ROOT__/plugins/cache/demo"
+      }
+    ],
+    "sleeping@market": [
+      {
+        "scope": "user",
+        "installPath": "__ROOT__/plugins/cache/sleeping"
+      }
+    ]
+  }
+}

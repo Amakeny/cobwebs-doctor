@@ -1,0 +1,2 @@
+{"type": "user", "uuid": "h1", "timestamp": "2026-01-14T10:00:00.000Z", "entrypoint": "sdk-cli", "cwd": "__PROJECT__", "message": {"role": "user", "content": "run"}}
+{"type": "assistant", "uuid": "u-m5", "timestamp": "2026-01-14T10:00:01.000Z", "entrypoint": "sdk-cli", "cwd": "__PROJECT__", "message": {"id": "m5", "model": "test-model", "role": "assistant", "content": [{"type": "tool_use", "id": "t10", "name": "mcp__projectdb__select", "input": {}}], "usage": {"input_tokens": 10, "cache_creation_input_tokens": 90, "cache_read_input_tokens": 4900, "output_tokens": 7777}}}

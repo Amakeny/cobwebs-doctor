@@ -1,0 +1,22 @@
+{
+  "skillOverrides": {
+    "gamma": "off"
+  },
+  "enabledPlugins": {
+    "demo@market": true,
+    "sleeping@market": false
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python /opt/hooks/guard.py --token do-not-report-hook"
+          }
+        ]
+      }
+    ]
+  }
+}

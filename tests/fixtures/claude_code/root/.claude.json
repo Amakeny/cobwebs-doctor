@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "weather": {
+      "command": "weather-server",
+      "env": {
+        "KEY": "do-not-report-env"
+      }
+    },
+    "never-called": {
+      "command": "x"
+    }
+  },
+  "projects": {
+    "__PROJECT__": {
+      "mcpServers": {}
+    }
+  }
+}
