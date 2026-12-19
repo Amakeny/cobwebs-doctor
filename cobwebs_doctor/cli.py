@@ -103,8 +103,32 @@ def encoded_under_home(home: Path) -> re.Pattern | None:
     return re.compile(re.escape(re.sub(r"[^A-Za-z0-9]", "-", plain)) + r"-[A-Za-z0-9._-]+", re.I)
 
 
-def _folder_hash(match: re.Match) -> str:
-    return "dir-" + hashlib.sha256(match.group(0).rstrip(":/\\").encode()).hexdigest()[:6]
+#: conventional sub-folders whose names are safe to show in rules_file names
+CONVENTIONAL_RULE_DIRS = frozenset({".claude", ".codex", ".gemini", ".opencode", ".agent", ".agents", "rules"})
+
+
+def _mask_rule_subfolders(name: str) -> str:
+    """Hash non-conventional sub-folder names inside a rules_file name (e.g. project-1/client/brief.md)."""
+    prefix = ""
+    rest = name
+    project_match = re.match(r"^(project-\d+/|~/)", rest)
+    if project_match:
+        prefix = project_match.group(1)
+        rest = rest[len(prefix) :]
+    elif ":" in rest:
+        colon = rest.index(":") + 1
+        prefix = rest[:colon]
+        rest = rest[colon:]
+    parts = re.split(r"[/\\]+", rest)
+    if len(parts) <= 1:
+        return name
+    masked = [p if p.lower() in CONVENTIONAL_RULE_DIRS else _folder_hash(p) for p in parts[:-1]]
+    return prefix + "/".join([*masked, parts[-1]])
+
+
+def _folder_hash(match: re.Match | str) -> str:
+    text = match if isinstance(match, str) else match.group(0)
+    return "dir-" + hashlib.sha256(text.rstrip(":/\\").encode()).hexdigest()[:6]
 
 
 def redact(data: dict, home: Path, show_paths: bool) -> dict:
@@ -135,6 +159,8 @@ def redact(data: dict, home: Path, show_paths: bool) -> dict:
             name = NESTED.sub(lambda m: _folder_hash(m) + ":", name)
             if not installed:
                 name = FOLDER.sub(lambda m: _folder_hash(m) + "/", name)
+        elif not show_paths and kind == "rules_file":
+            name = _mask_rule_subfolders(name)
         return clean(name, is_name=True)
 
     for report in data["agents"].values():

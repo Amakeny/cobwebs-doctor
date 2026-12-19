@@ -249,6 +249,43 @@ class GracePeriodTest(TempDirTest):
         r4 = run(NOW + timedelta(days=15))
         self.assertEqual((r4["old_srv"], r4["fresh"], r4["added_srv"]), ("unused", "unused", "unused"))
 
+    def test_first_run_at_preserved_and_used_by_history_index_m4(self):
+        # M4: directly pins both halves of first_run_at (snapshot.write + snapshot.history_index)
+        history = self.tmp / "hist-first-run"
+        day = NOW.date().isoformat()
+        t1 = NOW.isoformat(timespec="seconds")
+        t2 = (NOW + timedelta(hours=3)).isoformat(timespec="seconds")
+        snapshot.write(
+            {"schema_version": 1, "generated_at": t1, "window_days": 30, "rare_threshold": 3, "agents": {"a": {"items": []}}},
+            history,
+        )
+        path = snapshot.write(
+            {"schema_version": 1, "generated_at": t2, "window_days": 30, "rare_threshold": 3, "agents": {"a": {"items": []}}},
+            history,
+        )
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["generated_at"], t2)
+        self.assertEqual(saved["first_run_at"], t1)
+        _seen, baselines, _bn = snapshot.history_index(history, now=NOW + timedelta(hours=4))
+        self.assertEqual(baselines["a"], NOW)
+        self.assertEqual(path.name, f"snapshot-{day}.json")
+
+        # G04: pre-baseline file mtime stays "new" even when baseline_new is empty
+        pre = _touch_at(self.tmp / "pre" / "SKILL.md", NOW - timedelta(days=2))
+        item = Item("skill", "pre", "user", path=pre)
+        core.assign_verdicts(
+            [item],
+            frozenset({"skill"}),
+            rare=3,
+            grace_days=14,
+            now=NOW + timedelta(days=1),
+            agent="a",
+            first_seen={("a", "skill", "pre", ""): NOW},
+            baselines={"a": NOW},
+            baseline_new=set(),
+        )
+        self.assertEqual(item.verdict, "new")
+
     def test_redacted_uuid_server_matches_baseline_g09(self):
         # G09 / M2: a UUID-named MCP server is stored redacted as connector-<hash>
         uuid_srv = "00000000-0000-4000-8000-000000009999"

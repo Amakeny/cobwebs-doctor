@@ -157,7 +157,7 @@ enabled = false
 
         plug = self.root / "plugins" / "cache" / "market" / "demo-pack" / "1.10.0"
         write(plug / ".codex-plugin" / "plugin.json", json.dumps({"name": "demo-pack"}))
-        write(plug / "skills" / "lint" / "SKILL.md", "---\ndescription: Lint.\n---\n")
+        write(plug / "skills" / "lint" / "SKILL.md", "---\nname: custom-lint\ndescription: Lint.\n---\n")
         write(plug / "agents" / "pack-agent.toml", 'name = "pack-agent"\ndescription = "Plugin agent."\n')
         write(plug / "hooks" / "hooks.json", json.dumps({"hooks": {"Stop": [{"matcher": "*", "hooks": [{"type": "command", "command": "python pack_stop.py"}]}]}}))
         # N3: bare server map in .mcp.json (no mcpServers wrapper)
@@ -220,6 +220,11 @@ enabled = false
                             {
                                 "type": "input_text",
                                 "text": "<skill><name>other-pack:lint</name></skill>",
+                            },
+                            # M4: re-prefixed frontmatter alias on plugin skill
+                            {
+                                "type": "input_text",
+                                "text": "<skill><name>demo-pack:custom-lint</name></skill>",
                             },
                         ],
                     },
@@ -312,7 +317,7 @@ enabled = false
         self.assertIn("proj-skill", by_kind["skill"])
         self.assertIn("shared-skill", by_kind["skill"])
         # N1: qualified plugin skills stay distinct and attribute to the right plugin
-        self.assertEqual(by_kind["skill"]["demo-pack:lint"].uses, 0)
+        self.assertEqual(by_kind["skill"]["demo-pack:lint"].uses, 1)  # M4: via prefixed frontmatter alias
         self.assertEqual(by_kind["skill"]["other-pack:lint"].uses, 1)
         self.assertNotIn("stale-v9", by_kind["skill"])  # C08: 1.10.0 beat 1.9.0
         self.assertNotIn("ghost-skill", by_kind["skill"])  # N3: unconfigured cache entry ignored
@@ -336,7 +341,7 @@ enabled = false
 
         # I2 + N1 + N3: plugins from cache/, NOT project source manifest or unconfigured cache
         self.assertIn("demo-pack@market", by_kind["plugin"])
-        self.assertEqual(by_kind["plugin"]["demo-pack@market"].uses, 1)
+        self.assertEqual(by_kind["plugin"]["demo-pack@market"].uses, 2)  # demo-pack:lint + pack-db
         self.assertEqual(by_kind["plugin"]["other-pack@market"].uses, 1)
         self.assertFalse(by_kind["plugin"]["sleeping-pack@market"].enabled)
         self.assertNotIn("unconfigured-pack@market", by_kind["plugin"])
@@ -396,6 +401,31 @@ enabled = false
         report = core.scan([adapter], days=30, rare=2, now=NOW).agents["codex"]
         self.assertTrue(any("SQLite state files are not parsed" in w for w in report.warnings))
         self.assertEqual([i.name for i in report.items], ["helper"])
+
+    def test_plugin_implicit_shell_read_and_prerelease_sort(self):
+        # M1: implicit shell read of a plugin cache SKILL.md credits the right plugin
+        # M3: 1.0.0 stable beats 1.0.0-beta prerelease
+        root = self.tmp / "plug-m1-m3"
+        write(root / "config.toml", '[plugins."one@m"]\nenabled = true\n[plugins."two@m"]\nenabled = true\n')
+        p1 = root / "plugins" / "cache" / "m" / "one" / "1.0.0-beta"
+        p1_stable = root / "plugins" / "cache" / "m" / "one" / "1.0.0"
+        p2 = root / "plugins" / "cache" / "m" / "two" / "1.0.0"
+        write(p1 / "skills" / "beta-only" / "SKILL.md", "---\n---\n")
+        write(p1_stable / "skills" / "lint" / "SKILL.md", "---\n---\n")
+        write(p2 / "skills" / "lint" / "SKILL.md", "---\n---\n")
+        target = p2 / "skills" / "lint" / "SKILL.md"
+        write(
+            root / "sessions" / "2026" / "01" / "20" / "rollout-m1.jsonl",
+            jsonl(
+                meta("s-m1", str(self.tmp)),
+                fn_call("c-m1", "shell", {"command": f"cat {target}"}),
+            ),
+        )
+        report = core.scan([CodexAdapter(roots=[root], home=self.tmp / "eh-m1", env={})], days=30, rare=2, now=NOW).agents["codex"]
+        skills = {i.name: i for i in report.items if i.kind == "skill"}
+        self.assertNotIn("one:beta-only", skills)  # M3: stable 1.0.0 beat 1.0.0-beta
+        self.assertEqual(skills["one:lint"].uses, 0)
+        self.assertEqual(skills["two:lint"].uses, 1)  # M1: implicit read credited to plugin "two"
 
     def test_plugin_local_version_beats_semver(self):
         root = self.tmp / "local-plug"

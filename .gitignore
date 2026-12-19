@@ -1,8 +1,8 @@
 __pycache__/
 *.pyc
 .venv/
-build/
-dist/
+/build/
+/dist/
 *.egg-info/
 # generated reports
 /report.md

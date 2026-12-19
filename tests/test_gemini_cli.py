@@ -237,6 +237,25 @@ class GeminiCliTest(TempDirTest):
         self.assertEqual([i.name for i in report.items], ["own"])
         self.assertFalse(any("malformed JSON" in w for w in report.warnings), report.warnings)
 
+    def test_unc_project_root_is_not_touched(self):
+        # M2: .project_root pointing at a UNC/network share must be skipped without calling is_dir()
+        unc_home = self.tmp / "unc-home"
+        proj_chat = unc_home / ".gemini" / "tmp" / "hash-unc"
+        write(proj_chat / ".project_root", r"\\invalid.example\share\repo")
+        write(proj_chat / "chats" / "session-u.json", json.dumps({"sessionId": "gu", "startTime": WHEN, "messages": []}))
+        from unittest import mock
+
+        orig_is_dir = Path.is_dir
+
+        def guard(self_path: Path) -> bool:
+            if str(self_path).startswith(("\\\\", "//")):
+                raise AssertionError(f"touched network path: {self_path}")
+            return orig_is_dir(self_path)
+
+        with mock.patch.object(Path, "is_dir", guard):
+            adapter = GeminiCliAdapter(home=unc_home, env={})
+            core.scan([adapter], days=30, rare=2, now=NOW)
+
     def test_sessions_inventory_and_usage(self):
         report = core.scan([self.adapter()], days=30, rare=2, now=NOW).agents["gemini_cli"]
         self.assertTrue(report.experimental)

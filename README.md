@@ -2,7 +2,7 @@
 
 Find the parts of your AI coding agent setup that are installed but never or rarely used, and track how much always-loaded context your setup costs over time.
 
-`cobwebs-doctor` is a standalone, read-only Python CLI (standard library only, zero tokens, no network, no telemetry). It runs on Windows, macOS and Linux, outputs Markdown and JSON, and keeps local date-stamped snapshots so history survives agent transcript cleanup.
+`cobwebs-doctor` is a standalone, read-only Python CLI (standard library only, zero tokens, no network, no telemetry). It runs on Windows, macOS and Linux, outputs Markdown and JSON, and keeps local date-stamped snapshots of earlier reports (though a new scan still only reads usage from transcripts the agent has not yet cleaned up).
 
 ## Supported agents
 
@@ -73,7 +73,7 @@ Exit code is `0` on success (even when cobwebs are found) and `2` on usage error
 
 ## Sample report
 
-Generated solely from the synthetic fixtures under `tests/fixtures/` (`--agents claude_code,opencode,antigravity --grace-days 0`):
+Generated solely from the synthetic fixtures under `tests/fixtures/` (run against each fixture home with `--agents claude_code,opencode,antigravity --grace-days 0`; note that running this flag set without `--root` scans your own setup):
 
 ```markdown
 # cobwebs-doctor report
@@ -85,7 +85,7 @@ Generated 2026-01-31T00:00:00+00:00. Window: last 30 days. "rare" means 1 to 2 u
 | Agent | Sessions | Headless | Subagent runs | Items | Used | Rare | Unused | New | Unknown | Built-in | Disabled | Startup tokens (measured median) | Shared always-loaded (estimated) |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | claude_code | 3 | 1 | 1 | 23 | 2 | 9 | 3 | 0 | 5 | 2 | 2 | 40,000 | 249 |
-| opencode | 2 | 0 | 1 | 10 | 0 | 4 | 2 | 0 | 3 | 0 | 1 | 1,500 | 19 |
+| opencode | 2 | 0 | 1 | 11 | 0 | 4 | 3 | 0 | 3 | 0 | 1 | 1,500 | 30 |
 | antigravity | 2 | 0 | 1 | 11 | 0 | 3 | 3 | 0 | 3 | 1 | 1 | 1,000 | 37 |
 
 ## Cobwebs
@@ -126,16 +126,16 @@ Shipped with the tool rather than installed by the user; excluded from Cobwebs b
 
 ## Privacy
 
-- **Read-only:** never writes to agent config or data directories. SQLite databases are opened with `mode=ro` and `PRAGMA query_only = ON`.
-- **What is read:** item names, scopes, file sizes, frontmatter names/descriptions, session ids, timestamps, tool/MCP/skill/subagent names, compaction markers and token counts.
-- **What is never read:** credential tables in SQLite (`opencode.db` reads only `session_v2`, `session_message`, `session_part`), Codex `*.sqlite` state files, secret files (`.env*`, `.secrets*`, `auth.json`, `*credentials*`, `*.credentials.json`, `*oauth-token*`, `*-tokens.json`, `google_accounts.json`, `token.json`), and prompt or response text (only leading command/`<skill>` markers where an agent has no dedicated tool record).
-- **What the default report hides:** file paths, project folder names (replaced with stable anonymous labels `project-1`, `project-2`, ...), encoded project slugs, drive paths, UUIDs (hashed to `connector-<hash>`), nested skill folder prefixes, and home directories.
+- **Read-only intent:** never modifies agent configs or transcripts. SQLite databases are opened with `mode=ro` and `PRAGMA query_only = ON` (opening a live WAL database may still create a `-shm` sidecar).
+- **What is parsed vs kept:** prompt and response text is never stored or written to a report. Transcript and config files (`~/.claude.json`, `settings.json`, `config.toml`, `opencode.json`, `mcp_config.json`) are parsed locally in memory, and instruction/memory files are read in full to measure size; only names, scopes, sizes, ids, timestamps, compaction markers and token counts are kept. To detect invocations where an agent lacks a dedicated tool record, OpenCode Code Mode `execute` source, Codex shell command arguments and Gemini `displayContent` are inspected in memory and discarded immediately.
+- **What is never read:** credential tables in SQLite (`opencode.db` reads only `session_v2`, `session_message`, `session_part`), Codex `*.sqlite` state files, and secret files (`.env*`, `.secrets*`, `auth.json`, `*credentials*`, `*.credentials.json`, `*oauth-token*`, `*-tokens.json`, `google_accounts.json`, `token.json`).
+- **What the default report hides:** file paths, project folder names (replaced with stable anonymous labels `project-1`, `project-2`, ...), non-conventional sub-folder names inside project `rules_file` paths (hashed to `dir-<hash>`), encoded project slugs, drive paths, UUIDs (hashed to `connector-<hash>`), nested skill folder prefixes, and home directories. Item names (skills, agents, MCP servers, rule file names, unmatched usage) appear as they are, so review a report before sharing it publicly.
 - **`--show-paths`:** opts in to showing file paths and the project label legend, still rewriting the home directory to `~`.
 - **Zero external calls:** no network requests, no LLM calls, no telemetry.
 
 ## How it compares
 
-`cobwebs-doctor` fills a different slot from existing tools rather than replacing them. [ccusage](https://github.com/ccusage/ccusage) tracks token spend and estimated API costs across many coding CLIs, but does not inventory installed skills, subagents, commands, MCP servers or hooks, nor flag unused ones. [agnix](https://github.com/agent-sh/agnix) is a fast multi-agent static linter and LSP for config syntax and spec rules, but does not read session transcripts to see what is actually used at runtime. [claude-skill-audit](https://github.com/itsrahulap/claude-skill-audit) is the closest overlap on runtime context and unused-extension auditing, but is specific to Claude Code and packaged as an in-session plugin; `cobwebs-doctor` is standalone, cross-agent, Windows/macOS/Linux, deterministic, and tracks longitudinal snapshots outside your coding sessions.
+`cobwebs-doctor` fills a different slot from existing tools rather than replacing them. [ccusage](https://github.com/ccusage/ccusage) tracks token spend and estimated API costs across many coding CLIs, but does not inventory installed skills, subagents, commands, MCP servers or hooks, nor flag unused ones. [agnix](https://github.com/agent-sh/agnix) is a fast multi-agent static linter and LSP for config syntax and spec rules, but does not read session transcripts to see what is actually used at runtime. [claude-skill-audit](https://github.com/itsrahulap/claude-skill-audit) is the closest overlap: it covers Claude Code in more depth (context breakdown, token cost, its own history and baseline drift), as a plugin whose scripts also run in a terminal. `cobwebs-doctor` covers several agents with one inventory and one report.
 
 ## Contributing and license
 

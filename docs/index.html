@@ -19,7 +19,7 @@ cobwebs-doctor --days 30 --out ./reports</code></pre>
 
     <section>
       <h2>What it does</h2>
-      <p>Scans local agent configurations and session transcripts read-only, cross-references what is installed against what is actually invoked, and writes a Markdown report, a JSON snapshot, or both. Snapshots survive agent transcript cleanup, so you can diff changes across runs with <code>cobwebs-doctor diff</code>.</p>
+      <p>Scans local agent configurations and session transcripts read-only, cross-references what is installed against what is actually invoked, and writes a Markdown report, a JSON snapshot, or both. Snapshots keep earlier reports after agent transcript cleanup (new scans still read only remaining transcripts), so you can diff changes across runs with <code>cobwebs-doctor diff</code>.</p>
       <p>No network calls. No LLM calls. No tokens burned. No telemetry.</p>
     </section>
 
@@ -54,12 +54,12 @@ cobwebs-doctor --days 30 --out ./reports</code></pre>
 
     <section>
       <h2>Privacy</h2>
-      <p>Agent directories are never modified. SQLite databases are opened read-only (<code>mode=ro</code>, <code>PRAGMA query_only = ON</code>) and credential tables are never queried. Secret files (<code>.env*</code>, <code>.secrets*</code>, <code>auth.json</code>, <code>*credentials*</code>, OAuth token files) are skipped by path and symlink target. Default reports hide file paths, project folder names (replaced with anonymous <code>project-N</code> labels), encoded slugs, UUIDs and home directories. Pass <code>--show-paths</code> only when you want local paths (with home shown as <code>~</code>).</p>
+      <p>Agent directories are not modified (opening a live WAL SQLite database with <code>mode=ro</code> and <code>PRAGMA query_only = ON</code> may still create a <code>-shm</code> sidecar). Prompt and response text is never stored or written to a report; transcript and config files are parsed locally in memory, and only names, sizes, ids, timestamps and token counts are kept. Credential tables and secret files (<code>.env*</code>, <code>.secrets*</code>, <code>auth.json</code>, <code>*credentials*</code>, OAuth token files) are skipped by path and symlink target. Default reports hide file paths, project folder names (anonymous <code>project-N</code> labels), non-conventional rule sub-folders (<code>dir-&lt;hash&gt;</code>), encoded slugs, UUIDs and home directories. Item names appear as they are, so review a report before sharing. Pass <code>--show-paths</code> only when you want local paths (with home shown as <code>~</code>).</p>
     </section>
 
     <section>
       <h2>Positioning</h2>
-      <p><code>ccusage</code> tracks token spend and cost estimates; <code>agnix</code> lints config syntax across agents; <code>claude-skill-audit</code> audits context and skills inside Claude Code. <code>cobwebs-doctor</code> is a standalone, cross-agent, deterministic CLI focused on runtime cobwebs and always-loaded context overhead over time.</p>
+      <p><code>ccusage</code> tracks token spend and cost estimates; <code>agnix</code> lints config syntax across agents; <code>claude-skill-audit</code> covers Claude Code in more depth (context breakdown, token cost, its own history and baseline drift) as a plugin whose scripts also run in a terminal. <code>cobwebs-doctor</code> covers several agents with one inventory and one report.</p>
     </section>
 
     <footer>

@@ -149,6 +149,27 @@ class ReportPrivacyTest(TempDirTest):
             self.assertEqual(opencode.plugin_name(entry), "tool")
         self.assertEqual(opencode.plugin_name("@scope/tool@1.0.0"), "@scope/tool@1.0.0")
 
+    def test_rule_subfolder_names_are_hashed(self):
+        data = {
+            "agents": {
+                "x": {
+                    "warnings": [],
+                    "unmatched_usage": [],
+                    "items": [
+                        {"kind": "rules_file", "name": "project-1/zzclientname/zzbrief.md", "scope": "project", "source": "", "aliases": [], "path": None},
+                        {"kind": "rules_file", "name": "project-1/.claude/rules/style.md", "scope": "project", "source": "", "aliases": [], "path": None},
+                        {"kind": "rules_file", "name": "project-1/CLAUDE.md", "scope": "project", "source": "", "aliases": [], "path": None},
+                    ],
+                }
+            },
+            "projects": {},
+        }
+        masked = [i["name"] for i in cli.redact(data, self.tmp / "person", show_paths=False)["agents"]["x"]["items"]]
+        self.assertNotIn("zzclientname", masked[0])
+        self.assertTrue(masked[0].startswith("project-1/dir-") and masked[0].endswith("/zzbrief.md"))
+        self.assertEqual(masked[1], "project-1/.claude/rules/style.md")
+        self.assertEqual(masked[2], "project-1/CLAUDE.md")
+
 
 class SecretPathTest(TempDirTest):
     def test_every_component_counts(self):

@@ -88,8 +88,18 @@ def _skill_from_path(value) -> str:
     match = SKILL_PATH.search(value)
     if not match:
         return ""
-    above = re.split(r"[/\\]+", value[: match.start()].lower())
-    return match.group(1) if "skills" in above else ""
+    above = re.split(r"[/\\]+", value[: match.start()])
+    above_lower = [part.lower() for part in above]
+    if "skills" not in above_lower:
+        return ""
+    skill = match.group(1)
+    # M1: qualify plugin cache paths as "<plugin>:<skill>" so implicit reads credit the right plugin.
+    for idx in range(len(above_lower) - 3):
+        if above_lower[idx : idx + 2] == ["plugins", "cache"] and idx + 3 < len(above):
+            plugin = above[idx + 3]
+            if plugin:
+                return f"{plugin}:{skill}"
+    return skill
 
 
 def _skill_names_from_message(content) -> list[str]:
@@ -142,14 +152,17 @@ def _iter_skill_files(folder: Path, max_depth: int = MAX_SKILL_DEPTH) -> list[Pa
 
 
 def _plugin_version_key(path: Path) -> tuple:
-    """Sort key matching Codex: ``local`` wins, else highest numeric semver tuple."""
+    """Sort key matching Codex: ``local`` wins, else highest semver (stable above prerelease)."""
     name = path.name
     if name == "local":
-        return (2, (), "")
-    parts = name.lstrip("vV").split("-")[0].split(".")
+        return (2, (), 1, "", "")
+    cleaned = name.lstrip("vV")
+    core, sep, pre = cleaned.partition("-")
+    parts = core.split(".")
     if parts and all(part.isdigit() for part in parts):
-        return (1, tuple(int(part) for part in parts), name)
-    return (0, (), name)
+        is_stable = 0 if sep else 1
+        return (1, tuple(int(part) for part in parts), is_stable, pre, name)
+    return (0, (), 0, name, name)
 
 
 @dataclass

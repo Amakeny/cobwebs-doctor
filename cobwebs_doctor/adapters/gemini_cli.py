@@ -212,11 +212,12 @@ class GeminiCliAdapter(Adapter):
             for path, nested_subagent, project_dir in self._chat_files(tmp_dir):
                 if project_dir:
                     add_project(scan.projects, project_dir)
-                    # Include project-local commands so /proj-cmd in displayContent is recognised.
-                    proj_cmds = Path(project_dir) / ".gemini" / "commands"
-                    if proj_cmds.is_dir():
-                        for cmd_path in proj_cmds.rglob("*.toml"):
-                            commands.add(":".join(cmd_path.relative_to(proj_cmds).with_suffix("").parts))
+                    # M2: never touch UNC/network paths; only inspect local directories accepted by add_project.
+                    if not project_dir.startswith(("\\\\", "//")) and path_key(Path(project_dir)) in scan.projects:
+                        proj_cmds = Path(project_dir) / ".gemini" / "commands"
+                        if proj_cmds.is_dir():
+                            for cmd_path in proj_cmds.rglob("*.toml"):
+                                commands.add(":".join(cmd_path.relative_to(proj_cmds).with_suffix("").parts))
                 if not mtime_since(path, since):
                     continue
                 if path.suffix.lower() == ".jsonl":
