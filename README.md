@@ -23,12 +23,14 @@ Every agent root can also be overridden on the command line with `--root agent=P
 Requires Python 3.10 or newer. No runtime dependencies.
 
 ```bash
-pip install .
+pip install git+https://github.com/Amakeny/cobwebs-doctor.git
 ```
 
 Or run straight from a checkout:
 
 ```bash
+git clone https://github.com/Amakeny/cobwebs-doctor.git
+cd cobwebs-doctor
 python -m cobwebs_doctor --days 30
 ```
 

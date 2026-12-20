@@ -24,6 +24,11 @@ classifiers = [
     "Topic :: Software Development :: Quality Assurance",
 ]
 
+[project.urls]
+Homepage = "https://amakeny.github.io/cobwebs-doctor/"
+Repository = "https://github.com/Amakeny/cobwebs-doctor"
+Issues = "https://github.com/Amakeny/cobwebs-doctor/issues"
+
 [project.scripts]
 cobwebs-doctor = "cobwebs_doctor.cli:main"
 
