@@ -1,4 +1,14 @@
-# cobwebs-doctor
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo_lockup_light.png">
+    <img src="docs/assets/logo_lockup.png" alt="cobwebs-doctor" width="560">
+  </picture>
+</p>
+
+<p align="center">
+  <a href="docs/assets/promo.mp4"><img src="docs/assets/promo_preview.gif" alt="14-second demo: scan, verdicts, diff" width="720"></a><br>
+  <sub>14-second demo (illustrative rows). Click for the full-quality MP4.</sub>
+</p>
 
 Find the parts of your AI coding agent setup that are installed but never or rarely used, and track how much always-loaded context your setup costs over time.
 

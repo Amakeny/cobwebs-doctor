@@ -5,16 +5,29 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>cobwebs-doctor</title>
   <meta name="description" content="A read-only, zero-token CLI that finds unused extensions and always-loaded context overhead across AI coding agents.">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="assets/favicon_32.png" sizes="32x32" type="image/png">
+  <meta property="og:title" content="cobwebs-doctor">
+  <meta property="og:description" content="Find what your AI coding agents have installed but never use. Read-only, zero tokens, no network.">
+  <meta property="og:image" content="https://amakeny.github.io/cobwebs-doctor/assets/social_preview.png">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
   <main>
     <header>
       <p class="eyebrow">MIT licensed &middot; Python 3.10+ &middot; stdlib only</p>
-      <h1>cobwebs-doctor</h1>
+      <h1 class="logo">
+        <picture>
+          <source media="(prefers-color-scheme: light)" srcset="assets/logo_lockup_light.png">
+          <img src="assets/logo_lockup.png" alt="cobwebs-doctor" width="480">
+        </picture>
+      </h1>
       <p class="lead">Find the parts of your AI coding agent setup that are installed but never or rarely used, and track how much always-loaded context they cost over time.</p>
       <pre class="install"><code>pip install git+https://github.com/Amakeny/cobwebs-doctor.git
 cobwebs-doctor --days 30 --out ./reports</code></pre>
+      <video class="demo" src="assets/promo.mp4" poster="assets/social_preview.png" autoplay muted loop playsinline controls></video>
+      <p class="note">14-second demo. Table rows are illustrative.</p>
     </header>
 
     <section>
