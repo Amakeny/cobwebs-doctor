@@ -1,13 +1,13 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/logo_lockup_light.png">
-    <img src="docs/assets/logo_lockup.png" alt="cobwebs-doctor" width="560">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/lockup-dark.svg">
+    <img src="docs/assets/lockup.svg" alt="cobwebs-doctor" width="480">
   </picture>
 </p>
 
 <p align="center">
-  <a href="docs/assets/promo.mp4"><img src="docs/assets/promo_preview.gif" alt="14-second demo: scan, verdicts, diff" width="720"></a><br>
-  <sub>14-second demo (illustrative rows). Click for the full-quality MP4.</sub>
+  <a href="https://amakeny.github.io/cobwebs-doctor/"><img src="docs/assets/film_preview.webp" alt="Film: 168 threads, 27 stay tight and coloured, the rest hang slack and grey" width="720"></a><br>
+  <sub>Every thread is one item from a real 30-day scan: 168 items, 27 used, 8 rare, 133 unused (103 of them from one framework in one project). Click to watch with sound.</sub>
 </p>
 
 Find the parts of your AI coding agent setup that are installed but never or rarely used, and track how much always-loaded context your setup costs over time.

@@ -7,9 +7,10 @@
   <meta name="description" content="A read-only, zero-token CLI that finds unused extensions and always-loaded context overhead across AI coding agents.">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <link rel="icon" href="assets/favicon_32.png" sizes="32x32" type="image/png">
+  <link rel="apple-touch-icon" href="assets/apple_touch_icon.png">
   <meta property="og:title" content="cobwebs-doctor">
   <meta property="og:description" content="Find what your AI coding agents have installed but never use. Read-only, zero tokens, no network.">
-  <meta property="og:image" content="https://amakeny.github.io/cobwebs-doctor/assets/social_preview.png">
+  <meta property="og:image" content="https://amakeny.github.io/cobwebs-doctor/assets/social_card.jpg">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -19,15 +20,15 @@
       <p class="eyebrow">MIT licensed &middot; Python 3.10+ &middot; stdlib only</p>
       <h1 class="logo">
         <picture>
-          <source media="(prefers-color-scheme: light)" srcset="assets/logo_lockup_light.png">
-          <img src="assets/logo_lockup.png" alt="cobwebs-doctor" width="480">
+          <source media="(prefers-color-scheme: dark)" srcset="assets/lockup-dark.svg">
+          <img src="assets/lockup.svg" alt="cobwebs-doctor" width="420" height="60">
         </picture>
       </h1>
       <p class="lead">Find the parts of your AI coding agent setup that are installed but never or rarely used, and track how much always-loaded context they cost over time.</p>
       <pre class="install"><code>pip install git+https://github.com/Amakeny/cobwebs-doctor.git
 cobwebs-doctor --days 30 --out ./reports</code></pre>
-      <video class="demo" src="assets/promo.mp4" poster="assets/social_preview.png" autoplay muted loop playsinline controls></video>
-      <p class="note">14-second demo. Table rows are illustrative.</p>
+      <video class="demo" src="assets/film.mp4" poster="assets/film_poster.jpg" autoplay muted loop playsinline controls></video>
+      <p class="note">28 seconds, with sound. Every thread is one item from a real 30-day scan of one Claude Code setup: 168 items, 27 used, 8 rare, 133 unused. 103 of the unused ones came from a single framework installed in one project. Built-in, new and unmeasurable items are not counted.</p>
     </header>
 
     <section>
@@ -76,7 +77,7 @@ cobwebs-doctor --days 30 --out ./reports</code></pre>
     </section>
 
     <footer>
-      <p>cobwebs-doctor contributors &middot; MIT License</p>
+      <p>cobwebs-doctor contributors &middot; MIT License &middot; Fonts: Instrument Sans and JetBrains Mono (<a href="fonts/InstrumentSans-OFL.txt">OFL</a>)</p>
     </footer>
   </main>
 </body>

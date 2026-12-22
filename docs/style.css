@@ -1,20 +1,37 @@
+@font-face {
+  font-family: "Instrument Sans";
+  src: url("fonts/InstrumentSans.woff2") format("woff2");
+  font-weight: 400 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("fonts/JetBrainsMono.woff2") format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+}
+
 :root {
+  color-scheme: light dark;
+  --sans: "Instrument Sans", "Segoe UI", system-ui, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
   --bg: #ffffff;
-  --fg: #141414;
-  --muted: #555b63;
-  --line: #e2e5e9;
-  --code-bg: #f5f6f8;
-  --accent: #1f2937;
+  --fg: #0b1a30;
+  --muted: #5b6b80;
+  --line: #dfe4eb;
+  --code-bg: #f4f6f9;
+  --accent: #0b1a30;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0f1114;
-    --fg: #e8eaed;
-    --muted: #9aa0a6;
-    --line: #262a30;
-    --code-bg: #181b20;
-    --accent: #d8dce2;
+    --bg: #0b1a30;
+    --fg: #f4f6f9;
+    --muted: #9aa7b8;
+    --line: #22334d;
+    --code-bg: #12243f;
+    --accent: #f4f6f9;
   }
 }
 
@@ -26,7 +43,7 @@ body {
   margin: 0;
   background: var(--bg);
   color: var(--fg);
-  font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  font: 16px/1.6 var(--sans);
   -webkit-font-smoothing: antialiased;
 }
 
@@ -42,10 +59,8 @@ header {
 }
 
 .eyebrow {
-  margin: 0 0 8px;
-  font-size: 12px;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
+  margin: 0 0 28px;
+  font-size: 14px;
   color: var(--muted);
 }
 
@@ -57,16 +72,18 @@ h1 {
 }
 
 .lead {
-  margin: 0 0 20px;
-  font-size: 17px;
-  color: var(--muted);
+  margin: 0 0 24px;
+  font-size: 20px;
+  line-height: 1.45;
+  letter-spacing: -0.01em;
+  text-wrap: pretty;
 }
 
 h2 {
-  margin: 36px 0 12px;
-  font-size: 17px;
+  margin: 44px 0 12px;
+  font-size: 24px;
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.035em;
 }
 
 p, li {
@@ -85,19 +102,25 @@ pre {
   border: 1px solid var(--line);
   border-radius: 6px;
   overflow-x: auto;
-  font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font: 13px/1.6 var(--mono);
 }
 
 code {
-  font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font: 13px var(--mono);
   background: var(--code-bg);
   padding: 1px 5px;
   border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+
+pre, code {
+  font-variant-ligatures: none;
 }
 
 pre code {
   background: none;
   padding: 0;
+  overflow-wrap: normal;
 }
 
 table {
@@ -123,6 +146,10 @@ th {
   color: var(--muted);
 }
 
+a {
+  color: inherit;
+}
+
 footer {
   margin-top: 48px;
   padding-top: 20px;
@@ -132,14 +159,13 @@ footer {
 }
 
 .logo {
-  margin: 0 0 16px;
+  margin: 0 0 24px;
   line-height: 0;
 }
 
 .logo img {
   max-width: 100%;
   height: auto;
-  border-radius: 8px;
 }
 
 .demo {
@@ -148,5 +174,20 @@ footer {
   margin: 24px 0 6px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: #0a0f10;
+  aspect-ratio: 16 / 9;
+  background: #eef1f5;
+}
+
+@media (max-width: 480px) {
+  td:first-child code {
+    white-space: nowrap;
+  }
+
+  table, table code {
+    font-size: 12px;
+  }
+
+  table code {
+    padding: 1px 3px;
+  }
 }
